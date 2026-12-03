@@ -4,7 +4,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use telemetry_privacy::{Consent, PrivacyGate};
 use telemetry_queue::{EventQueue, MemoryQueue, QueueConfig};
-use telemetry_schema::{new_id, validate_id, Event, EventDefinition, Limits, Properties, Registry};
+use telemetry_schema::{
+    new_id, validate_id, DiagnosticSeverity, Event, EventDefinition, Limits, Properties, Registry,
+    COUNTER_WINDOW_EVENT, SPAN_WINDOW_EVENT,
+};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default, Deserialize)]
@@ -109,6 +112,21 @@ impl WasmTelemetry {
         }
         if !self.gate.enabled(definition.category) {
             return Ok(());
+        }
+        // These shapes require the native SDK's registration, sampling, or
+        // aggregation state. The generic browser API cannot supply it.
+        if matches!(name, COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT)
+            || (name == "error"
+                && (["grouping_key", "context_key", "context_value"]
+                    .iter()
+                    .any(|key| properties.contains_key(*key))
+                    || properties
+                        .get("severity")
+                        .and_then(Value::as_str)
+                        .and_then(DiagnosticSeverity::from_exported_label)
+                        .is_some()))
+        {
+            return Err(failure());
         }
         self.gate.sanitize(definition, &mut properties);
         let event = Event {

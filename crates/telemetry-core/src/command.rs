@@ -1,5 +1,6 @@
 use super::{
-    ActionResult, Category, Error, EventDefinition, Properties, Telemetry, WorkflowOutcome,
+    ActionResult, Category, DiagnosticReport, DiagnosticSeverity, Error, ErrorReport,
+    ErrorSeverity, EventDefinition, Properties, Recoverability, Telemetry, WorkflowOutcome,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,6 +28,34 @@ enum Command {
         code: String,
         message: String,
     },
+    EnableWindowedMetrics {},
+    RegisterErrorGroupingKey {
+        key: String,
+    },
+    RegisterErrorContext {
+        key: String,
+        value: String,
+    },
+    ReportError {
+        report: TypedReport<ErrorSeverity>,
+    },
+    ReportGroupedError {
+        key: String,
+        report: TypedReport<ErrorSeverity>,
+    },
+    ReportErrorWithContext {
+        key: String,
+        value: String,
+        report: TypedReport<ErrorSeverity>,
+    },
+    ReportDiagnostic {
+        report: TypedReport<DiagnosticSeverity>,
+    },
+    SetDiagnosticSampling {
+        info_every: u32,
+        warn_every: u32,
+    },
+    LocalDiagnosticCounts {},
     Increment {
         name: String,
         amount: f64,
@@ -75,6 +104,58 @@ enum Command {
     Capabilities {},
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedReport<Severity> {
+    code: String,
+    component: String,
+    operation: String,
+    severity: Severity,
+    recoverability: WireRecoverability,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireRecoverability {
+    Unknown,
+    Recoverable,
+    Unrecoverable,
+}
+
+impl From<WireRecoverability> for Recoverability {
+    fn from(value: WireRecoverability) -> Self {
+        match value {
+            WireRecoverability::Unknown => Self::Unknown,
+            WireRecoverability::Recoverable => Self::Recoverable,
+            WireRecoverability::Unrecoverable => Self::Unrecoverable,
+        }
+    }
+}
+
+impl TypedReport<ErrorSeverity> {
+    fn error_report(&self) -> ErrorReport<'_> {
+        ErrorReport {
+            code: &self.code,
+            component: &self.component,
+            operation: &self.operation,
+            severity: self.severity,
+            recoverability: self.recoverability.into(),
+        }
+    }
+}
+
+impl TypedReport<DiagnosticSeverity> {
+    fn diagnostic_report(&self) -> DiagnosticReport<'_> {
+        DiagnosticReport {
+            code: &self.code,
+            component: &self.component,
+            operation: &self.operation,
+            severity: self.severity,
+            recoverability: self.recoverability.into(),
+        }
+    }
+}
+
 impl Telemetry {
     /// Language-independent commands retain the same validation and privacy semantics.
     pub fn command(&self, command: Value) -> Result<Value, Error> {
@@ -94,6 +175,34 @@ impl Telemetry {
             Command::RegisterEvent { definition } => self.register_event(definition)?,
             Command::Action { id, result } => self.action(&id, result)?,
             Command::CaptureError { code, message } => self.capture_error(&code, &message)?,
+            Command::EnableWindowedMetrics {} => self.enable_windowed_metrics()?,
+            Command::RegisterErrorGroupingKey { key } => self.register_error_grouping_key(&key)?,
+            Command::RegisterErrorContext { key, value } => {
+                self.register_error_context(&key, &value)?
+            }
+            Command::ReportError { report } => self.report_error(report.error_report())?,
+            Command::ReportGroupedError { key, report } => {
+                self.report_grouped_error(report.error_report(), &key)?
+            }
+            Command::ReportErrorWithContext { key, value, report } => {
+                self.report_error_with_context(report.error_report(), &key, &value)?
+            }
+            Command::ReportDiagnostic { report } => {
+                self.report_diagnostic(report.diagnostic_report())?
+            }
+            Command::SetDiagnosticSampling {
+                info_every,
+                warn_every,
+            } => self.set_diagnostic_sampling(info_every, warn_every)?,
+            Command::LocalDiagnosticCounts {} => {
+                let counts = self.local_diagnostic_counts();
+                return Ok(json!({
+                    "trace": counts.trace,
+                    "debug": counts.debug,
+                    "info_sampled_out": counts.info_sampled_out,
+                    "warn_sampled_out": counts.warn_sampled_out,
+                }));
+            }
             Command::Increment { name, amount } => self.increment(&name, amount)?,
             Command::ScreenEnter { id } => self.screen_enter(&id)?,
             Command::ScreenLeave { id } => self.screen_leave(&id)?,

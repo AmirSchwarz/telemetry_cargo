@@ -11,6 +11,9 @@ def main():
     source = Path(__file__).resolve().parent
     target = source.parent / "crates" / "telemetry-schema" / "schema"
     pairs = [(source / "registry-v1.json", target / "registry-v1.json"),
+             (source / "commands-v1.schema.json", target / "commands-v1.schema.json"),
+             (source / "fixtures" / "commands-v1.json",
+              source.parent / "tests" / "fixtures" / "commands-v1.json"),
              (source / "fixtures" / "action-v1.json", target / "action-v1.json"),
              (source / "fixtures" / "action-v1.json",
               source.parent / "crates" / "telemetry-queue" / "schema" / "action-v1.json")]

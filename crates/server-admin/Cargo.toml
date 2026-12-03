@@ -1,0 +1,18 @@
+[package]
+name = "server-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "tokio"] }
+ring = "0.17"
+rusqlite.workspace = true
+serde.workspace = true
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

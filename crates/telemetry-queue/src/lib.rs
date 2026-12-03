@@ -1,4 +1,9 @@
-//! Bounded, oldest-first queues. Batches remain queued until acknowledged.
+//! Bounded queues. Batches remain queued until acknowledged.
+//!
+//! Diagnostics can reclaim space from ordinary events under pressure. Urgent
+//! diagnostics have priority over other diagnostics, with FIFO within each
+//! eviction class. A mixed batch of at least two records reserves one slot for
+//! an ordinary record when urgent records would otherwise fill it.
 //!
 //! Byte limits refer to serialized event payloads, not SQLite file allocation.
 //! SQLite is plaintext; callers must provision filesystem permissions and keys
@@ -9,7 +14,9 @@ use std::{
     collections::{BTreeSet, VecDeque},
     fmt,
 };
-use telemetry_schema::{validate_envelope, Category, Event, Limits};
+use telemetry_schema::{
+    validate_envelope, Category, DiagnosticSeverity, ErrorSeverity, Event, Limits,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -69,11 +76,51 @@ pub trait EventQueue: Send {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Ordinary,
+    Diagnostic,
+    Urgent,
+}
+
 #[derive(Clone)]
 struct Entry {
     event: Event,
     encoded: String,
     queued_at: u64,
+    priority: Priority,
+}
+
+impl Entry {
+    fn new(event: Event, encoded: String, queued_at: u64) -> Self {
+        let priority = if event.category == Category::Diagnostics {
+            let severity = event.properties.get("severity");
+            if event.event_name != "error" {
+                Priority::Diagnostic
+            } else if severity
+                .and_then(serde_json::Value::as_str)
+                .and_then(DiagnosticSeverity::from_exported_label)
+                .is_some()
+            {
+                Priority::Ordinary
+            } else if matches!(
+                severity.and_then(|value| ErrorSeverity::deserialize(value).ok()),
+                Some(ErrorSeverity::Critical | ErrorSeverity::Fatal)
+            ) {
+                Priority::Urgent
+            } else {
+                Priority::Diagnostic
+            }
+        } else {
+            Priority::Ordinary
+        };
+        Self {
+            event,
+            encoded,
+            queued_at,
+            priority,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -107,33 +154,51 @@ impl MemoryQueue {
         self.bytes = self.entries.iter().map(|e| e.encoded.len()).sum();
     }
 
-    fn enforce_bounds(&mut self) {
-        for category in Category::ALL {
-            while self
+    fn push(&mut self, entry: Entry) {
+        let size = entry.encoded.len();
+        if self.bytes + size > self.config.max_bytes {
+            let protected: usize = self
                 .entries
                 .iter()
-                .filter(|e| e.event.category == category)
-                .count()
-                > self.config.per_category_max_events
-            {
-                if let Some(index) = self
-                    .entries
-                    .iter()
-                    .position(|e| e.event.category == category)
-                {
-                    if let Some(entry) = self.entries.remove(index) {
-                        self.bytes -= entry.encoded.len();
-                    }
-                }
+                .filter(|queued| queued.priority > entry.priority)
+                .map(|queued| queued.encoded.len())
+                .sum();
+            // The new record cannot fit without evicting records of a higher
+            // priority. Drop it before disturbing other entries.
+            if protected + size > self.config.max_bytes {
+                return;
             }
+        }
+        let category = entry.event.category;
+        self.bytes += size;
+        self.entries.push_back(entry);
+
+        // Only the category receiving a new event can exceed its count limit.
+        if self
+            .entries
+            .iter()
+            .filter(|entry| entry.event.category == category)
+            .count()
+            > self.config.per_category_max_events
+        {
+            self.evict_oldest_with_lowest_priority(Some(category));
         }
         while self.entries.len() > self.config.max_events || self.bytes > self.config.max_bytes {
-            if let Some(entry) = self.entries.pop_front() {
-                self.bytes -= entry.encoded.len();
-            } else {
-                break;
-            }
+            self.evict_oldest_with_lowest_priority(None);
         }
+    }
+
+    fn evict_oldest_with_lowest_priority(&mut self, category: Option<Category>) {
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| category.is_none_or(|value| entry.event.category == value))
+            .min_by_key(|(_, entry)| entry.priority)
+            .map(|(index, _)| index)
+            .expect("over-budget queue has a matching entry");
+        let entry = self.entries.remove(index).expect("existing entry index");
+        self.bytes -= entry.encoded.len();
     }
 }
 
@@ -164,23 +229,25 @@ impl EventQueue for MemoryQueue {
             return Ok(expired);
         }
         let before = self.entries.len();
-        self.bytes += encoded.len();
-        self.entries.push_back(Entry {
-            event,
-            encoded,
-            queued_at: now_ms,
-        });
-        self.enforce_bounds();
+        self.push(Entry::new(event, encoded, now_ms));
         Ok(expired + before + 1 - self.entries.len())
     }
 
     fn batch(&mut self, limit: usize, now_ms: u64) -> Result<Vec<Event>, QueueError> {
         self.expire(now_ms);
+        let ordinary = self
+            .entries
+            .iter()
+            .filter(|entry| entry.priority != Priority::Urgent);
+        let reserve = usize::from(limit > 1 && ordinary.clone().next().is_some());
         Ok(self
             .entries
             .iter()
+            .filter(|entry| entry.priority == Priority::Urgent)
+            .take(limit - reserve)
+            .chain(ordinary)
             .take(limit)
-            .map(|e| e.event.clone())
+            .map(|entry| entry.event.clone())
             .collect())
     }
 
@@ -286,13 +353,7 @@ mod sqlite {
                     if encoded.len() > memory.config.max_bytes {
                         continue;
                     }
-                    memory.bytes += encoded.len();
-                    memory.entries.push_back(Entry {
-                        event,
-                        encoded,
-                        queued_at: queued_at as u64,
-                    });
-                    memory.enforce_bounds();
+                    memory.push(Entry::new(event, encoded, queued_at as u64));
                 }
             }
             let mut queue = Self {
@@ -456,7 +517,12 @@ mod sqlite {
 
         #[test]
         fn failed_disk_mutations_preserve_index_and_unacknowledged_events() {
-            let mut queue = SqliteQueue::open(":memory:", QueueConfig::default()).unwrap();
+            let limits = QueueConfig {
+                max_events: 1,
+                per_category_max_events: 1,
+                ..QueueConfig::default()
+            };
+            let mut queue = SqliteQueue::open(":memory:", limits).unwrap();
             let first: Event =
                 serde_json::from_str(include_str!("../schema/action-v1.json")).unwrap();
             queue.enqueue(first.clone(), now_unix_ms()).unwrap();
@@ -469,6 +535,16 @@ mod sqlite {
                 .is_err());
             let mut second = first.clone();
             second.event_id = telemetry_schema::new_id();
+            second.category = Category::Diagnostics;
+            second.event_name = "error".into();
+            second.properties = serde_json::from_value(serde_json::json!({
+                "code": "disk.full",
+                "component": "database",
+                "operation": "write",
+                "severity": "fatal",
+                "recoverability": "unknown"
+            }))
+            .unwrap();
             assert!(queue.enqueue(second, now_unix_ms()).is_err());
             assert_eq!(queue.batch(100, now_unix_ms()).unwrap(), vec![first]);
         }
@@ -529,6 +605,18 @@ mod tests {
             workflow_id: None,
         }
     }
+    fn urgent(id: &str, severity: &str) -> Event {
+        let mut event = event(Category::Diagnostics, id);
+        event.properties.remove("message");
+        event.properties.extend([
+            ("component".into(), "database".into()),
+            ("operation".into(), "write".into()),
+            ("severity".into(), severity.into()),
+            ("recoverability".into(), "unknown".into()),
+        ]);
+        event
+    }
+
     fn config() -> QueueConfig {
         QueueConfig {
             max_events: 3,
@@ -536,6 +624,30 @@ mod tests {
             per_category_max_events: 2,
             ttl_ms: 100,
         }
+    }
+
+    #[test]
+    fn sampled_lower_diagnostics_cannot_replace_ordinary_errors() {
+        let mut queue = MemoryQueue::new(QueueConfig {
+            max_events: 2,
+            per_category_max_events: 1,
+            ..QueueConfig::default()
+        })
+        .unwrap();
+        let error = event(Category::Diagnostics, "error.code");
+        queue.enqueue(error.clone(), 1).unwrap();
+        for severity in ["info", "warn"] {
+            let mut lower = event(Category::Diagnostics, "status.code");
+            lower.properties.remove("message");
+            lower.properties.extend([
+                ("component".into(), "documents".into()),
+                ("operation".into(), "import".into()),
+                ("severity".into(), severity.into()),
+                ("recoverability".into(), "recoverable".into()),
+            ]);
+            queue.enqueue(lower, 2).unwrap();
+        }
+        assert_eq!(queue.batch(2, 2).unwrap(), [error]);
     }
 
     #[test]
@@ -556,6 +668,99 @@ mod tests {
         queue.acknowledge(&[b.event_id]).unwrap();
         assert_eq!(queue.len(), 2);
     }
+    #[test]
+    fn ordinary_pressure_reclaims_ordinary_capacity_before_diagnostics() {
+        let mut queue = MemoryQueue::new(QueueConfig {
+            per_category_max_events: 3,
+            ..config()
+        })
+        .unwrap();
+        let diagnostic = event(Category::Diagnostics, "operation.failed");
+        let a = event(Category::UsageAggregate, "a");
+        let b = event(Category::UsageAggregate, "b");
+        let c = event(Category::UsageAggregate, "c");
+        for record in [diagnostic.clone(), a, b.clone()] {
+            assert_eq!(queue.enqueue(record, 0).unwrap(), 0);
+        }
+        assert_eq!(queue.enqueue(c.clone(), 1).unwrap(), 1);
+        assert_eq!(queue.batch(10, 1).unwrap(), vec![diagnostic, b, c]);
+    }
+
+    #[test]
+    fn urgent_diagnostics_displace_less_urgent_diagnostics_and_share_batches() {
+        let mut queue = MemoryQueue::new(config()).unwrap();
+        let ordinary = event(Category::UsageAggregate, "a");
+        let diagnostic = event(Category::Diagnostics, "operation.failed");
+        let critical = urgent("database.write_failed", "critical");
+        let fatal = urgent("database.unavailable", "fatal");
+        for record in [ordinary.clone(), diagnostic, critical.clone()] {
+            assert_eq!(queue.enqueue(record, 0).unwrap(), 0);
+        }
+        assert_eq!(queue.enqueue(fatal.clone(), 1).unwrap(), 1);
+        let another_diagnostic = event(Category::Diagnostics, "operation.changed");
+        assert_eq!(queue.enqueue(another_diagnostic, 1).unwrap(), 1);
+        assert_eq!(queue.batch(1, 1).unwrap(), vec![critical.clone()]);
+        assert_eq!(
+            queue.batch(2, 1).unwrap(),
+            vec![critical.clone(), ordinary.clone()]
+        );
+        assert_eq!(
+            queue.batch(3, 1).unwrap(),
+            vec![critical.clone(), fatal, ordinary]
+        );
+        queue.acknowledge(&[critical.event_id]).unwrap();
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn ordinary_record_that_cannot_fit_with_priority_bytes_leaves_existing_records() {
+        let regular = event(Category::UsageAggregate, "a");
+        let diagnostic = urgent("database.unavailable", "fatal");
+        let max_bytes = [&regular, &diagnostic]
+            .iter()
+            .map(|record| serde_json::to_vec(record).unwrap().len())
+            .sum();
+        let mut queue = MemoryQueue::new(QueueConfig {
+            max_bytes,
+            ..config()
+        })
+        .unwrap();
+        queue.enqueue(regular.clone(), 0).unwrap();
+        queue.enqueue(diagnostic.clone(), 0).unwrap();
+        let larger = event(Category::UsageAggregate, "longer");
+        assert_eq!(queue.enqueue(larger, 1).unwrap(), 1);
+        assert_eq!(queue.batch(3, 1).unwrap(), vec![diagnostic, regular]);
+        assert_eq!(queue.byte_len(), max_bytes);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_restores_priority_before_acknowledgement() {
+        let path = std::env::temp_dir().join(format!("telemetry-priority-{}.sqlite", new_id()));
+        let now = telemetry_schema::now_unix_ms();
+        let cfg = QueueConfig {
+            ttl_ms: 60_000,
+            ..config()
+        };
+        let diagnostic = event(Category::Diagnostics, "operation.failed");
+        let critical = urgent("database.write_failed", "critical");
+        {
+            let mut queue = SqliteQueue::open(&path, cfg.clone()).unwrap();
+            queue.enqueue(diagnostic.clone(), now).unwrap();
+            queue.enqueue(critical.clone(), now).unwrap();
+            assert_eq!(queue.batch(1, now).unwrap(), vec![critical.clone()]);
+        }
+        {
+            let mut queue = SqliteQueue::open(&path, cfg.clone()).unwrap();
+            assert_eq!(queue.batch(1, now).unwrap(), vec![critical.clone()]);
+            queue.acknowledge(&[critical.event_id]).unwrap();
+        }
+        let mut queue = SqliteQueue::open(&path, cfg).unwrap();
+        assert_eq!(queue.batch(1, now).unwrap(), vec![diagnostic]);
+        drop(queue);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn ttl_and_consent_purge() {
         let mut queue = MemoryQueue::new(config()).unwrap();

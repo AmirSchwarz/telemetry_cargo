@@ -2,12 +2,19 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// Histograms use upper-inclusive millisecond boundaries; the last bucket is +Inf.
-pub const SPAN_BUCKET_BOUNDS_MS: [f64; 8] = [1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1_000.0, 5_000.0];
+pub const SPAN_BUCKET_BOUNDS_MS: [f64; 8] = telemetry_schema::SPAN_HISTOGRAM_BOUNDS_MS;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CounterAggregate {
     pub count: u64,
     pub sum: f64,
+}
+
+impl CounterAggregate {
+    pub(super) fn add(&mut self, amount: f64) {
+        self.count = self.count.saturating_add(1);
+        self.sum += amount;
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

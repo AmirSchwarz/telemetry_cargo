@@ -4,6 +4,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, time::SystemTime};
 
+mod diagnostic_severity;
+mod error_context;
+mod remote_settings;
+mod window;
+
+pub use diagnostic_severity::{diagnostic_otlp_severity, DiagnosticSeverity};
+pub use error_context::error_context;
+pub use remote_settings::{
+    RemoteSettings, MAX_REMOTE_SETTINGS_BYTES, REMOTE_SETTINGS_PATH, REMOTE_SETTINGS_SCHEMA_VERSION,
+};
+
+pub use window::{
+    valid_metric_window, valid_span_histogram, WindowMetric, COUNTER_WINDOW_EVENT,
+    METRIC_WINDOW_MS, SPAN_BUCKET_FIELDS, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
+};
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_REGISTRY_EVENTS: usize = 256;
 pub const REDACTED: &str = "[redacted]";
@@ -28,6 +44,26 @@ impl Category {
         Self::UsageSession,
         Self::ExtendedSupport,
     ];
+}
+
+/// Severity levels accepted by the structured diagnostic error event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorSeverity {
+    Error,
+    Critical,
+    Fatal,
+}
+
+impl ErrorSeverity {
+    /// OTLP severity number and text. Critical and fatal both use the fatal range.
+    pub fn otlp(self) -> (u8, &'static str) {
+        match self {
+            Self::Error => (17, "ERROR"),
+            Self::Critical => (21, "CRITICAL"),
+            Self::Fatal => (24, "FATAL"),
+        }
+    }
 }
 
 pub type Properties = BTreeMap<String, Value>;
@@ -202,6 +238,29 @@ impl Registry {
         if event.category != definition.category {
             return Err(SchemaError("event category mismatch"));
         }
+        if event.event_name == "error" {
+            let typed_fields = ["component", "operation", "severity", "recoverability"];
+            let present = typed_fields
+                .iter()
+                .filter(|field| event.properties.contains_key(**field))
+                .count();
+            let grouped = event.properties.contains_key("grouping_key");
+            let contextual = error_context(&event.properties)?.is_some();
+            let lower = event
+                .properties
+                .get("severity")
+                .and_then(Value::as_str)
+                .and_then(DiagnosticSeverity::from_exported_label)
+                .is_some();
+            if ((present != 0 || grouped || contextual)
+                && (present != typed_fields.len()
+                    || !event.properties.contains_key("code")
+                    || event.properties.contains_key("message")))
+                || (grouped && lower)
+            {
+                return Err(SchemaError("invalid structured error properties"));
+            }
+        }
         for (key, value) in &event.properties {
             let rule = definition
                 .properties
@@ -219,6 +278,12 @@ impl Registry {
             if !valid {
                 return Err(SchemaError("property value violates schema"));
             }
+        }
+        if matches!(
+            event.event_name.as_str(),
+            COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT
+        ) {
+            WindowMetric::from_event(event)?;
         }
         Ok(())
     }
@@ -385,6 +450,69 @@ mod tests {
             .validate(&event, &Limits::default())
             .is_ok());
     }
+    #[test]
+    fn exact_context_pair_requires_a_complete_typed_error() {
+        let registry = Registry::default();
+        let limits = Limits::default();
+        let mut event = event();
+        event.category = Category::Diagnostics;
+        event.event_name = "error".into();
+        event.properties = Properties::from([
+            ("code".into(), "io.failure".into()),
+            ("context_key".into(), "media".into()),
+            ("context_value".into(), "pdf".into()),
+        ]);
+        assert!(registry.validate(&event, &limits).is_err());
+
+        event.properties.extend([
+            ("component".into(), "storage".into()),
+            ("operation".into(), "write".into()),
+            ("severity".into(), "critical".into()),
+            ("recoverability".into(), "recoverable".into()),
+        ]);
+        assert!(registry.validate(&event, &limits).is_ok());
+        assert_eq!(
+            error_context(&event.properties).unwrap(),
+            Some(("media", "pdf"))
+        );
+        event.properties.remove("context_key");
+        assert!(registry.validate(&event, &limits).is_err());
+        event
+            .properties
+            .insert("context_key".into(), "media".into());
+        event
+            .properties
+            .insert("context_value".into(), "private/path".into());
+        assert!(registry.validate(&event, &limits).is_err());
+    }
+
+    #[test]
+    fn grouping_key_is_optional_and_requires_complete_structured_error() {
+        let registry = Registry::default();
+        let limits = Limits::default();
+        let mut event = event();
+        event.category = Category::Diagnostics;
+        event.event_name = "error".into();
+        event.properties = Properties::from([
+            ("code".into(), "io.failure".into()),
+            ("grouping_key".into(), "disk-full".into()),
+        ]);
+        assert!(registry.validate(&event, &limits).is_err());
+        event.properties.extend([
+            ("component".into(), "storage".into()),
+            ("operation".into(), "write".into()),
+            ("severity".into(), "critical".into()),
+            ("recoverability".into(), "recoverable".into()),
+        ]);
+        assert!(registry.validate(&event, &limits).is_ok());
+        event
+            .properties
+            .insert("grouping_key".into(), "private/path".into());
+        assert!(registry.validate(&event, &limits).is_err());
+        event.properties.remove("grouping_key");
+        assert!(registry.validate(&event, &limits).is_ok());
+    }
+
     #[test]
     fn envelopes_deny_unknown_fields() {
         let mut value = serde_json::to_value(event()).unwrap();

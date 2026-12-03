@@ -1,0 +1,19 @@
+[package]
+name = "server-otlp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+protobuf = ["dep:opentelemetry-proto", "dep:prost"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+telemetry-schema.workspace = true
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace"], optional = true }
+prost = { version = "=0.14.4", default-features = false, features = ["derive", "std"], optional = true }

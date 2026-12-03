@@ -5,6 +5,20 @@ language adapters call the Rust engine and therefore share its categories, event
 names, property rules and consent behavior. Bindings must not accept arbitrary
 properties independently of this registry.
 
+The native dispatcher accepts the JSON objects described by
+`commands-v1.schema.json`. Commands can enable metric windows, register error
+grouping keys and context pairs, report typed errors and diagnostics, and
+configure diagnostic sampling. Each reporting command takes a `report`
+object with `code`, `component`, `operation`, `severity`, and
+`recoverability`. Grouped reports also take a `key`. Contextual reports
+take a `key` and `value` registered together on the same SDK instance.
+`local_diagnostic_counts` reads local TRACE and DEBUG counters and the number
+of sampled-out INFO and WARN reports.
+
+The native binding fixture is `fixtures/commands-v1.json`. Its native
+sequence exercises the dispatcher used by the C ABI. The browser has its own
+dispatcher and supports a separate set of commands.
+
 Run `python3 schemas/generate.py` after editing canonical assets. It vendors the
 registry and golden fixture under `crates/telemetry-schema/schema/`, keeping the
 Rust crate self-contained for packaging. `python3 schemas/generate.py --check`

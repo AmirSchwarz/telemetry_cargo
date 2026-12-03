@@ -1,7 +1,9 @@
 [
   {"name":"action","category":"usage_aggregate","properties":{"id":"identifier","result":{"enum":["success","failure","cancelled"]}}},
-  {"name":"error","category":"diagnostics","properties":{"code":"identifier","message":"redacted_text"}},
+  {"name":"error","category":"diagnostics","properties":{"code":"identifier","message":"redacted_text","component":"identifier","operation":"identifier","grouping_key":"identifier","context_key":"identifier","context_value":"identifier","severity":{"enum":["error","critical","fatal","info","warn"]},"recoverability":{"enum":["unknown","recoverable","unrecoverable"]}}},
   {"name":"metric.increment","category":"usage_aggregate","properties":{"name":"identifier","amount":"number"}},
+  {"name":"metric.counter_window","category":"usage_aggregate","properties":{"name":"identifier","start_ms":"number","end_ms":"number","count":"number","sum":"number"}},
+  {"name":"metric.span_window","category":"performance","properties":{"name":"identifier","start_ms":"number","end_ms":"number","count":"number","sum":"number","bucket_0":"number","bucket_1":"number","bucket_2":"number","bucket_3":"number","bucket_4":"number","bucket_5":"number","bucket_6":"number","bucket_7":"number","bucket_8":"number"}},
   {"name":"span","category":"performance","properties":{"name":"identifier","duration_ms":"number"}},
   {"name":"screen.enter","category":"usage_session","properties":{"id":"identifier"}},
   {"name":"screen.leave","category":"usage_session","properties":{"id":"identifier","duration_ms":"number"}},

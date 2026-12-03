@@ -89,6 +89,9 @@ pub use otlp::{otlp_requests, OtlpRequest, OtlpSignal};
 mod otlp_response;
 pub use otlp_response::parse_otlp_response;
 
+#[cfg(feature = "protobuf")]
+mod otlp_protobuf;
+
 #[cfg(feature = "http")]
 mod otlp_http;
 #[cfg(feature = "http")]

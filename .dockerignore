@@ -1,0 +1,16 @@
+**
+!Cargo.toml
+!Cargo.lock
+!vendor/
+!vendor/**
+!crates/
+!crates/**
+!schemas/
+!schemas/**
+!LICENSE
+!LICENSES/
+!LICENSES/**
+!NOTICE
+!deployment/
+!deployment/docker/
+!deployment/docker/Dockerfile

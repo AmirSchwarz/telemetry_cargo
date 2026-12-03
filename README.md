@@ -69,6 +69,18 @@ The facade's default features are `http`, `sqlite` and `tracing`. To use memory 
 telemetry = { package = "telemetry-rust", path = "/absolute/path/to/telemetrics/crates/telemetry-rust", default-features = false }
 ```
 
+## Run the development ingestion server
+
+The workspace includes a separate loopback service for OTLP/HTTP JSON
+and optional Protobuf. The server acknowledges committed SQLite journal
+records, seals partitioned Parquet archives, and supports retention,
+compaction, and leased downloads. Run `telemetryctl sync` to verify and
+cache the files locally. The analysis and MCP binaries query that cache.
+
+See [local ingestion](docs/operations/local-ingestion.md) for configuration
+and the [implementation backlog](docs/architecture/implementation-backlog.md)
+for acceptance status.
+
 ## Build and check
 
 The Cargo workspace declares Rust 1.89 or later. Run from the repository root:
@@ -86,4 +98,4 @@ The [check script](scripts/check.sh) also verifies generated schema artifacts an
 
 The canonical built-in registry is [schemas/registry-v1.json](schemas/registry-v1.json). The versioned C ABI is declared in [include/telemetry.h](include/telemetry.h); bindings send commands to the same Rust dispatcher. There is no client dependency on ClickStack or Aptabase. This is an OTLP exporter with privacy controls, not a replacement for the full OpenTelemetry SDK or distributed trace-context propagation.
 
-Licensed under [Apache License 2.0](LICENSE). Package namespaces and signing infrastructure must be chosen before package publication. Cargo packages currently set `publish = false`; pushing this source repository does not publish crates, wheels or npm packages. Third-party dependencies retain their own licenses.
+New versions of the unified SDK and server are licensed under [GNU AGPL v3.0 only](LICENSE). Prior Apache-2.0 versions retain their original terms. Review the [licensing and corresponding-source guide](docs/security/licensing.md) before distributing an application that incorporates the SDK or operating a modified server.

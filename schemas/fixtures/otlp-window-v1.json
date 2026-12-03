@@ -1,0 +1,128 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "example.app"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "1.0.0"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "telemetry-cargo"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "rust"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "0.1.0"
+            }
+          },
+          {
+            "key": "telemetry.platform",
+            "value": {
+              "stringValue": "linux"
+            }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "telemetry-cargo",
+            "version": "0.1.0"
+          },
+          "metrics": [
+            {
+              "name": "telemetry.documents.imported",
+              "sum": {
+                "aggregationTemporality": 1,
+                "isMonotonic": false,
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000040000000000",
+                    "timeUnixNano": "1700000100000000000",
+                    "asDouble": -1.5,
+                    "attributes": [
+                      {
+                        "key": "telemetry.category",
+                        "value": {
+                          "stringValue": "usage_aggregate"
+                        }
+                      },
+                      {
+                        "key": "telemetry.sample_count",
+                        "value": {
+                          "intValue": "2"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "telemetry.span.document.ocr",
+              "unit": "ms",
+              "histogram": {
+                "aggregationTemporality": 1,
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000040000000000",
+                    "timeUnixNano": "1700000100000000000",
+                    "count": "2",
+                    "sum": 5.125,
+                    "explicitBounds": [
+                      1.0,
+                      5.0,
+                      10.0,
+                      50.0,
+                      100.0,
+                      500.0,
+                      1000.0,
+                      5000.0
+                    ],
+                    "bucketCounts": [
+                      "1",
+                      "1",
+                      "0",
+                      "0",
+                      "0",
+                      "0",
+                      "0",
+                      "0",
+                      "0"
+                    ],
+                    "attributes": [
+                      {
+                        "key": "telemetry.category",
+                        "value": {
+                          "stringValue": "performance"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

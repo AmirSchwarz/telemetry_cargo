@@ -70,6 +70,399 @@ fn errors_are_redacted_and_upload_happens_on_worker() {
     assert_eq!(sdk.diagnostics().queue_depth, 0);
 }
 
+fn error_report() -> ErrorReport<'static> {
+    ErrorReport {
+        code: "import.failed",
+        component: "documents",
+        operation: "import",
+        severity: ErrorSeverity::Critical,
+        recoverability: Recoverability::Recoverable,
+    }
+}
+
+#[test]
+fn structured_errors_use_diagnostic_consent_and_require_semantic_identifiers() {
+    let transport = Arc::new(RecordingTransport::default());
+    let sdk = Telemetry::with_transport(config(), transport.clone()).unwrap();
+    let report = error_report();
+    sdk.report_error(report).unwrap();
+    assert_eq!(sdk.diagnostics().denied, 1);
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    assert!(matches!(
+        sdk.report_error(ErrorReport {
+            component: "/private/path",
+            ..report
+        }),
+        Err(Error::InvalidInput(_))
+    ));
+    sdk.report_error(report).unwrap();
+    sdk.flush(Duration::from_secs(1)).unwrap();
+
+    let events = transport.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let error = &events[0];
+    assert_eq!(error.event_name, "error");
+    assert_eq!(error.category, Category::Diagnostics);
+    assert_eq!(
+        error.properties,
+        props([
+            ("code", json!("import.failed")),
+            ("component", json!("documents")),
+            ("operation", json!("import")),
+            ("severity", json!("critical")),
+            ("recoverability", json!("recoverable")),
+        ])
+    );
+    assert!(error.session_id.is_none());
+    assert!(error.workflow_id.is_none());
+}
+
+fn diagnostic_report(severity: DiagnosticSeverity) -> DiagnosticReport<'static> {
+    DiagnosticReport {
+        code: "import.status",
+        component: "documents",
+        operation: "import",
+        severity,
+        recoverability: Recoverability::Recoverable,
+    }
+}
+
+#[test]
+fn lower_diagnostics_apply_consent_local_counters_and_central_sampling() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let trace = diagnostic_report(DiagnosticSeverity::Trace);
+    sdk.report_diagnostic(trace).unwrap();
+    assert_eq!(sdk.diagnostics().denied, 1);
+    assert_eq!(
+        sdk.local_diagnostic_counts(),
+        LocalDiagnosticCounts::default()
+    );
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    assert!(sdk.set_diagnostic_sampling(0, 2).is_err());
+    assert!(sdk.set_diagnostic_sampling(3, 1_025).is_err());
+    sdk.set_diagnostic_sampling(3, 2).unwrap();
+    sdk.report_diagnostic(trace).unwrap();
+    sdk.report_diagnostic(trace).unwrap();
+    sdk.report_diagnostic(diagnostic_report(DiagnosticSeverity::Debug))
+        .unwrap();
+    assert!(sdk
+        .report_diagnostic(DiagnosticReport {
+            code: "private/path",
+            ..trace
+        })
+        .is_err());
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    let invalid_info = DiagnosticReport {
+        component: "private/path",
+        ..diagnostic_report(DiagnosticSeverity::Info)
+    };
+    assert!(sdk.report_diagnostic(invalid_info).is_err());
+    for _ in 0..5 {
+        sdk.report_diagnostic(diagnostic_report(DiagnosticSeverity::Info))
+            .unwrap();
+    }
+    // Generic event capture must use the same sampling state as the typed API.
+    for _ in 0..3 {
+        sdk.event(
+            "error",
+            diagnostic_properties(
+                "import.status",
+                "documents",
+                "import",
+                DiagnosticSeverity::Warn,
+                Recoverability::Recoverable,
+            ),
+        )
+        .unwrap();
+    }
+    sdk.report_error(error_report()).unwrap();
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 5);
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|event| event.properties["severity"] == "info")
+            .count(),
+        2
+    );
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|event| event.properties["severity"] == "warn")
+            .count(),
+        2
+    );
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|event| event.properties["severity"] == "critical")
+            .count(),
+        1
+    );
+    assert_eq!(
+        sdk.local_diagnostic_counts(),
+        LocalDiagnosticCounts {
+            trace: 2,
+            debug: 1,
+            info_sampled_out: 3,
+            warn_sampled_out: 1,
+        }
+    );
+    sdk.set_consent(Category::Diagnostics, false).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    assert_eq!(
+        sdk.local_diagnostic_counts(),
+        LocalDiagnosticCounts::default()
+    );
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    sdk.report_diagnostic(diagnostic_report(DiagnosticSeverity::Info))
+        .unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 1);
+}
+
+#[test]
+fn small_queue_can_still_export_after_window_opt_in_is_rejected() {
+    let transport = Arc::new(RecordingTransport::default());
+    let mut config = enabled_config();
+    config.queue.max_bytes = 512;
+    let sdk = Telemetry::with_transport(config, transport.clone()).unwrap();
+
+    assert!(matches!(
+        sdk.enable_windowed_metrics(),
+        Err(Error::InvalidConfig(_))
+    ));
+    sdk.increment("documents.imported", 1.0).unwrap();
+    sdk.flush(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        transport.events.lock().unwrap()[0].event_name,
+        "metric.increment"
+    );
+    assert!(!sdk.diagnostics().closed);
+}
+
+#[test]
+fn enabled_metric_windows_seal_signed_deltas_and_mergeable_spans() {
+    let sdk = Telemetry::init(enabled_config()).unwrap();
+    // Existing raw events stay in the queue when windowing is first enabled.
+    sdk.increment("documents.imported", 4.0).unwrap();
+    sdk.enable_windowed_metrics().unwrap();
+    let origin = Instant::now();
+    let start = 1_700_000_040_000_u64;
+    sdk.state().unwrap().metric_windows = Some(MetricWindows::at(origin, start));
+    sdk.enable_windowed_metrics().unwrap();
+    sdk.increment("documents.imported", 2.0).unwrap();
+    sdk.increment("documents.imported", -3.5).unwrap();
+    {
+        let mut state = sdk.state().unwrap();
+        state.record_span("document.ocr", 0.125, None).unwrap();
+        state.record_span("document.ocr", 5.0, None).unwrap();
+        assert_eq!(state.queue.len(), 1);
+        state
+            .close_metric_windows(origin + Duration::from_secs(60))
+            .unwrap();
+        // An empty window produces no synthetic counters, spans or samples.
+        state
+            .close_metric_windows(origin + Duration::from_secs(120))
+            .unwrap();
+    }
+    let cumulative = sdk.aggregates();
+    assert_eq!(cumulative.counters["documents.imported"].sum, 2.5);
+    assert_eq!(cumulative.counters["documents.imported"].count, 3);
+    assert_eq!(cumulative.spans["document.ocr"].count, 2);
+
+    let events = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].event_name, "metric.increment");
+    let counter = &events[1];
+    let span = &events[2];
+    assert_eq!(counter.event_name, telemetry_schema::COUNTER_WINDOW_EVENT);
+    assert_eq!(counter.occurred_at, start + 60_000);
+    assert_eq!(counter.properties["sum"], -1.5);
+    assert_eq!(counter.properties["count"], 2);
+    assert_eq!(span.event_name, telemetry_schema::SPAN_WINDOW_EVENT);
+    assert_eq!(span.properties["sum"], 5.125);
+    assert_eq!(span.properties["bucket_0"], 1);
+    assert_eq!(span.properties["bucket_1"], 1);
+    assert_eq!(span.properties["bucket_8"], 0);
+}
+
+#[test]
+fn metric_window_flush_keeps_open_window_and_withdrawal_purges_it() {
+    let transport = Arc::new(RecordingTransport::default());
+    let sdk = Telemetry::with_transport(enabled_config(), transport.clone()).unwrap();
+    sdk.enable_windowed_metrics().unwrap();
+    let origin = Instant::now();
+    let start = 1_700_000_040_000_u64;
+    sdk.state().unwrap().metric_windows = Some(MetricWindows::at(origin, start));
+    sdk.increment("documents.imported", 1.0).unwrap();
+    sdk.state()
+        .unwrap()
+        .record_span("document.ocr", 10.0, None)
+        .unwrap();
+    sdk.flush(Duration::from_secs(1)).unwrap();
+    assert!(transport.events.lock().unwrap().is_empty());
+
+    sdk.set_consent(Category::UsageAggregate, false).unwrap();
+    sdk.state()
+        .unwrap()
+        .close_metric_windows(origin + Duration::from_secs(60))
+        .unwrap();
+    sdk.flush(Duration::from_secs(1)).unwrap();
+    let events = transport.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_name, telemetry_schema::SPAN_WINDOW_EVENT);
+    assert_eq!(events[0].category, Category::Performance);
+}
+
+#[test]
+fn error_context_is_paired_registered_and_consent_scoped() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let report = error_report();
+
+    assert!(sdk.register_error_context("media", "private/path").is_err());
+    sdk.register_error_context("media", "pdf").unwrap();
+    sdk.register_error_context("transport", "offline").unwrap();
+    sdk.report_error_with_context(report, "media", "pdf")
+        .unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    assert_eq!(sdk.diagnostics().denied, 1);
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    assert_eq!(
+        sdk.report_error_with_context(report, "transport", "pdf"),
+        Err(Error::InvalidInput("error context pair is not registered"))
+    );
+    let other_instance = Telemetry::init(enabled_config()).unwrap();
+    assert!(other_instance
+        .report_error_with_context(report, "media", "pdf")
+        .is_err());
+    sdk.report_error_with_context(report, "media", "pdf")
+        .unwrap();
+
+    let mut event = sdk
+        .state()
+        .unwrap()
+        .queue
+        .batch(1, now_unix_ms())
+        .unwrap()
+        .remove(0);
+    assert_eq!(event.properties["context_key"], "media");
+    assert_eq!(event.properties["context_value"], "pdf");
+    event
+        .properties
+        .insert("context_key".into(), "transport".into());
+    assert_eq!(
+        sdk.event("error", event.properties.clone()),
+        Err(Error::InvalidInput("error context pair is not registered"))
+    );
+    event.properties.remove("context_value");
+    assert!(sdk.event("error", event.properties).is_err());
+    sdk.report_error(report).unwrap();
+    sdk.capture_error("import.failed", "private/path").unwrap();
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 3);
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|event| event.properties.contains_key("context_key"))
+            .count(),
+        1
+    );
+    sdk.set_consent(Category::Diagnostics, false).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+}
+
+#[test]
+fn registered_error_context_bounds_the_number_of_exact_pairs() {
+    let sdk = Telemetry::init(config()).unwrap();
+    for index in 0..MAX_STATE_ENTRIES {
+        sdk.register_error_context("media", &format!("kind.{index}"))
+            .unwrap();
+    }
+    sdk.register_error_context("media", "kind.0").unwrap();
+    assert_eq!(
+        sdk.register_error_context("media", "overflow"),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        sdk.register_error_context("another", "kind.0"),
+        Err(Error::Capacity)
+    );
+}
+
+#[test]
+fn grouping_keys_apply_to_all_error_ingress_after_diagnostic_consent() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let report = error_report();
+    let key = "temporary-io";
+
+    sdk.report_grouped_error(report, "private/path").unwrap();
+    assert_eq!(sdk.diagnostics().denied, 1);
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    assert_eq!(
+        sdk.register_error_grouping_key("private/path"),
+        Err(Error::InvalidInput("invalid error grouping key"))
+    );
+    sdk.register_error_grouping_key(key).unwrap();
+    sdk.report_grouped_error(report, key).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    assert_eq!(
+        sdk.report_grouped_error(report, "other-io"),
+        Err(Error::InvalidInput("error grouping key is not registered"))
+    );
+    let other_instance = Telemetry::init(enabled_config()).unwrap();
+    assert!(other_instance.report_grouped_error(report, key).is_err());
+    sdk.clone().report_grouped_error(report, key).unwrap();
+
+    let mut event = sdk
+        .state()
+        .unwrap()
+        .queue
+        .batch(1, now_unix_ms())
+        .unwrap()
+        .remove(0);
+    assert_eq!(event.properties["grouping_key"], key);
+    event
+        .properties
+        .insert("grouping_key".into(), "other-io".into());
+    assert_eq!(
+        sdk.event("error", event.properties),
+        Err(Error::InvalidInput("error grouping key is not registered"))
+    );
+    sdk.report_error(report).unwrap();
+    sdk.capture_error("import.failed", "private/path").unwrap();
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 3);
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|event| event.properties.contains_key("grouping_key"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn grouping_key_registration_is_bounded_and_idempotent() {
+    let sdk = Telemetry::init(config()).unwrap();
+    for index in 0..MAX_STATE_ENTRIES {
+        sdk.register_error_grouping_key(&format!("group.{index}"))
+            .unwrap();
+    }
+    sdk.register_error_grouping_key("group.0").unwrap();
+    assert_eq!(
+        sdk.register_error_grouping_key("overflow"),
+        Err(Error::Capacity)
+    );
+}
+
 #[test]
 fn withdrawal_purges_queue_and_state_and_regrant_creates_new_session() {
     let sdk = Telemetry::init(enabled_config()).unwrap();
@@ -250,6 +643,20 @@ impl Transport for FailingTransport {
     }
 }
 
+fn wait_for_first_failed_export(sdk: &Telemetry) {
+    let mut state = sdk.state().unwrap();
+    state.requested = true;
+    sdk.inner.changed.notify_all();
+    let (state, _) = sdk
+        .inner
+        .changed
+        .wait_timeout_while(state, Duration::from_secs(2), |state| {
+            state.diagnostics.exporter_failures == 0
+        })
+        .unwrap();
+    assert_eq!(state.diagnostics.exporter_failures, 1);
+}
+
 #[test]
 fn retry_after_and_flush_deadline_keep_payload_for_later() {
     let transport = Arc::new(FailingTransport {
@@ -258,6 +665,7 @@ fn retry_after_and_flush_deadline_keep_payload_for_later() {
     });
     let sdk = Telemetry::with_transport(enabled_config(), transport.clone()).unwrap();
     sdk.action("search", ActionResult::Success).unwrap();
+    wait_for_first_failed_export(&sdk);
     let started = Instant::now();
     assert_eq!(
         sdk.flush(Duration::from_millis(30)),
@@ -383,6 +791,151 @@ fn otlp_is_default_and_configuration_round_trips() {
     assert!(serde_json::from_value::<Config>(json!({"export_protocol":"otlp_grpc"})).is_err());
 }
 
+fn remote_policy(revision: u64) -> RemoteSettings {
+    RemoteSettings {
+        schema_version: telemetry_schema::REMOTE_SETTINGS_SCHEMA_VERSION,
+        app_id: "example.app".to_owned(),
+        revision,
+        expires_at_unix_ms: now_unix_ms() + 60_000,
+        upload_interval_ms: 120_000,
+        batch_size: 64,
+    }
+}
+
+#[test]
+fn remote_settings_preserve_local_limits_and_fall_back_after_expiry() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let local_export = sdk.state().unwrap().next_export_at();
+    let policy = remote_policy(3);
+    for invalid in [
+        RemoteSettings {
+            app_id: "other.app".to_owned(),
+            ..policy.clone()
+        },
+        RemoteSettings {
+            expires_at_unix_ms: 1,
+            ..policy.clone()
+        },
+        RemoteSettings {
+            batch_size: 257,
+            ..policy.clone()
+        },
+        RemoteSettings {
+            upload_interval_ms: 59_999,
+            ..policy.clone()
+        },
+    ] {
+        assert!(matches!(
+            sdk.apply_remote_settings(invalid),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    assert_eq!(sdk.state().unwrap().effective_batch_size(), 256);
+    sdk.apply_remote_settings(policy.clone()).unwrap();
+    sdk.apply_remote_settings(policy.clone()).unwrap();
+    {
+        let state = sdk.state().unwrap();
+        assert_eq!(state.effective_batch_size(), 64);
+        assert_eq!(
+            state.next_export_at(),
+            local_export + Duration::from_secs(60)
+        );
+        assert_eq!(state.config.batch_size, 256);
+        assert_eq!(state.config.flush_interval_ms, 60_000);
+    }
+    sdk.capture_error("import.failed", "private/path").unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    assert!(!sdk.diagnostics().consent[&Category::Diagnostics]);
+
+    let stale = RemoteSettings {
+        revision: 2,
+        ..policy.clone()
+    };
+    let altered = RemoteSettings {
+        batch_size: 63,
+        ..policy.clone()
+    };
+    assert!(sdk.apply_remote_settings(stale.clone()).is_err());
+    assert!(sdk.apply_remote_settings(altered).is_err());
+    {
+        let mut state = sdk.state().unwrap();
+        let expiry = state.remote_settings.deadline().unwrap();
+        // An intervening backwards wall clock cannot extend the monotonic expiry.
+        state.remote_settings.expire(expiry, 0);
+        assert_eq!(state.effective_batch_size(), 256);
+        assert_eq!(state.next_export_at(), local_export);
+    }
+    assert!(sdk.apply_remote_settings(stale).is_err());
+    assert!(sdk.apply_remote_settings(policy).is_err());
+    sdk.apply_remote_settings(remote_policy(4)).unwrap();
+    assert_eq!(sdk.state().unwrap().effective_batch_size(), 64);
+}
+
+#[test]
+fn remote_policy_limits_periodic_batches_and_preserves_explicit_flush() {
+    struct BatchTransport(mpsc::Sender<usize>);
+    impl Transport for BatchTransport {
+        fn send(&self, events: &[Event], _: Duration) -> Result<(), TransportError> {
+            self.0.send(events.len()).unwrap();
+            Ok(())
+        }
+    }
+
+    let (batches, sent) = mpsc::channel();
+    let sdk =
+        Telemetry::with_transport(enabled_config(), Arc::new(BatchTransport(batches))).unwrap();
+    sdk.apply_remote_settings(RemoteSettings {
+        batch_size: 1,
+        ..remote_policy(1)
+    })
+    .unwrap();
+    for _ in 0..3 {
+        sdk.action("search", ActionResult::Success).unwrap();
+    }
+    sdk.state().unwrap().next_export = NextExport::At(Instant::now());
+    sdk.inner.changed.notify_all();
+    assert_eq!(sent.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+    // Automatic export must not drain a backlog through many small requests.
+    assert_eq!(
+        sent.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    assert_eq!(sdk.diagnostics().queue_depth, 2);
+
+    sdk.flush(Duration::from_secs(1)).unwrap();
+    assert_eq!(sent.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+    assert_eq!(sent.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+}
+
+#[test]
+fn export_defaults_apply_only_to_omitted_settings() {
+    let defaults = config();
+    assert_eq!(defaults.batch_size, 256);
+    assert_eq!(defaults.flush_interval_ms, 60_000);
+    assert_eq!(defaults.queue.max_bytes, 4 * 1024 * 1024);
+    assert_eq!(defaults.queue.ttl_ms, 86_400_000);
+
+    let omitted: Config = serde_json::from_value(json!({
+        "app_id": "example.app",
+        "app_version": "1.0"
+    }))
+    .unwrap();
+    assert_eq!(omitted.batch_size, defaults.batch_size);
+    assert_eq!(omitted.flush_interval_ms, defaults.flush_interval_ms);
+
+    let explicit: Config = serde_json::from_value(json!({
+        "app_id": "example.app",
+        "app_version": "1.0",
+        "batch_size": 100,
+        "flush_interval_ms": 30_000
+    }))
+    .unwrap();
+    let encoded = serde_json::to_value(explicit).unwrap();
+    assert_eq!(encoded["batch_size"], 100);
+    assert_eq!(encoded["flush_interval_ms"], 30_000);
+}
+
 #[test]
 fn legacy_protocol_is_explicit_and_rejects_otlp_options() {
     let mut legacy = config();
@@ -442,7 +995,7 @@ impl Transport for PartialDeliveryTransport {
                 error: Some(TransportError {
                     message: "later signal temporarily unavailable".to_owned(),
                     retryable: true,
-                    retry_after: None,
+                    retry_after: Some(Duration::from_secs(60)),
                 }),
             }
         } else {
@@ -462,6 +1015,7 @@ fn successful_signal_is_not_replayed_after_a_later_signal_fails() {
     let sdk = Telemetry::with_transport(enabled_config(), transport.clone()).unwrap();
     sdk.action("first", ActionResult::Success).unwrap();
     sdk.increment("second", 1.0).unwrap();
+    wait_for_first_failed_export(&sdk);
     assert_eq!(
         sdk.flush(Duration::from_millis(30)),
         Err(Error::DeadlineExceeded)
@@ -598,6 +1152,49 @@ fn persisted_queue_is_purged_when_app_identity_or_consent_changes() {
     let sdk = Telemetry::init(denied).unwrap();
     assert_eq!(sdk.diagnostics().queue_depth, 0);
     drop(sdk);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn grouped_and_legacy_errors_restore_without_persisting_registration() {
+    let path = std::env::temp_dir().join(format!("telemetry-core-grouping-{}.sqlite", new_id()));
+    let mut config = enabled_config();
+    config.sqlite_path = Some(path.to_string_lossy().into_owned());
+
+    let first = Telemetry::init(config.clone()).unwrap();
+    first
+        .capture_error("import.failed", "private/path")
+        .unwrap();
+    first.register_error_grouping_key("temporary-io").unwrap();
+    first
+        .report_grouped_error(error_report(), "temporary-io")
+        .unwrap();
+    drop(first);
+
+    let restored = Telemetry::init(config).unwrap();
+    assert!(restored
+        .report_grouped_error(error_report(), "temporary-io")
+        .is_err());
+    let queued = restored
+        .state()
+        .unwrap()
+        .queue
+        .batch(10, now_unix_ms())
+        .unwrap();
+    assert_eq!(queued.len(), 2);
+    assert!(queued
+        .iter()
+        .any(|event| event.properties.get("grouping_key") == Some(&json!("temporary-io"))));
+    assert!(queued
+        .iter()
+        .any(|event| event.properties.get("message") == Some(&json!("[redacted]"))));
+
+    restored.set_consent(Category::Diagnostics, false).unwrap();
+    assert_eq!(restored.diagnostics().queue_depth, 0);
+    drop(restored);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));

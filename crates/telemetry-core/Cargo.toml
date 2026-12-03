@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = []
 http = ["telemetry-transport/http"]
+protobuf = ["http", "telemetry-transport/protobuf"]
 sqlite = ["telemetry-queue/sqlite"]
 
 [dependencies]

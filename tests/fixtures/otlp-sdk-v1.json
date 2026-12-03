@@ -1,0 +1,124 @@
+{
+  "/v1/logs": {
+    "resourceLogs": [
+      {
+        "resource": {
+          "attributes": [
+            {"key": "service.name", "value": {"stringValue": "example.app"}},
+            {"key": "service.version", "value": {"stringValue": "1.0.0"}},
+            {"key": "telemetry.sdk.name", "value": {"stringValue": "telemetry-cargo"}},
+            {"key": "telemetry.sdk.language", "value": {"stringValue": "rust"}},
+            {"key": "telemetry.sdk.version", "value": {"stringValue": "0.1.0"}},
+            {"key": "telemetry.platform", "value": {"stringValue": "linux"}}
+          ]
+        },
+        "scopeLogs": [
+          {
+            "logRecords": [
+              {
+                "attributes": [
+                  {"key": "telemetry.event_id", "value": {"stringValue": "00112233-4455-4677-8899-aabbccddee01"}},
+                  {"key": "telemetry.category", "value": {"stringValue": "diagnostics"}},
+                  {"key": "telemetry.schema_version", "value": {"intValue": "1"}},
+                  {"key": "telemetry.property.code", "value": {"stringValue": "import.failed"}},
+                  {"key": "telemetry.property.message", "value": {"stringValue": "[redacted]"}}
+                ],
+                "body": {
+                  "stringValue": "error"
+                },
+                "severityNumber": 17,
+                "severityText": "ERROR",
+                "timeUnixNano": "1700000000123000000"
+              }
+            ],
+            "scope": {
+              "name": "telemetry-cargo",
+              "version": "0.1.0"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "/v1/metrics": {
+    "resourceMetrics": [
+      {
+        "resource": {
+          "attributes": [
+            {"key": "service.name", "value": {"stringValue": "example.app"}},
+            {"key": "service.version", "value": {"stringValue": "1.0.0"}},
+            {"key": "telemetry.sdk.name", "value": {"stringValue": "telemetry-cargo"}},
+            {"key": "telemetry.sdk.language", "value": {"stringValue": "rust"}},
+            {"key": "telemetry.sdk.version", "value": {"stringValue": "0.1.0"}},
+            {"key": "telemetry.platform", "value": {"stringValue": "linux"}}
+          ]
+        },
+        "scopeMetrics": [
+          {
+            "metrics": [
+              {
+                "name": "telemetry.documents.imported",
+                "sum": {
+                  "aggregationTemporality": 1,
+                  "dataPoints": [
+                    {
+                      "asDouble": -1.5,
+                      "attributes": [
+                        {"key": "telemetry.category", "value": {"stringValue": "usage_aggregate"}}
+                      ],
+                      "timeUnixNano": "1700000000123000000"
+                    }
+                  ],
+                  "isMonotonic": false
+                }
+              }
+            ],
+            "scope": {
+              "name": "telemetry-cargo",
+              "version": "0.1.0"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "/v1/traces": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {"key": "service.name", "value": {"stringValue": "example.app"}},
+            {"key": "service.version", "value": {"stringValue": "1.0.0"}},
+            {"key": "telemetry.sdk.name", "value": {"stringValue": "telemetry-cargo"}},
+            {"key": "telemetry.sdk.language", "value": {"stringValue": "rust"}},
+            {"key": "telemetry.sdk.version", "value": {"stringValue": "0.1.0"}},
+            {"key": "telemetry.platform", "value": {"stringValue": "linux"}}
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "telemetry-cargo",
+              "version": "0.1.0"
+            },
+            "spans": [
+              {
+                "attributes": [
+                  {"key": "telemetry.event_id", "value": {"stringValue": "00112233-4455-4677-8899-aabbccddee03"}},
+                  {"key": "telemetry.category", "value": {"stringValue": "performance"}},
+                  {"key": "telemetry.schema_version", "value": {"intValue": "1"}}
+                ],
+                "endTimeUnixNano": "1700000000123000000",
+                "kind": 1,
+                "name": "document.ocr",
+                "spanId": "8899aabbccddee03",
+                "startTimeUnixNano": "1700000000122875000",
+                "traceId": "00112233445546778899aabbccddee03"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

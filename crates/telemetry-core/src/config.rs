@@ -51,8 +51,8 @@ impl Default for Config {
             limits: Limits::default(),
             idle_threshold_ms: 90_000,
             sqlite_path: None,
-            batch_size: 100,
-            flush_interval_ms: 30_000,
+            batch_size: 256,
+            flush_interval_ms: 60_000,
         }
     }
 }

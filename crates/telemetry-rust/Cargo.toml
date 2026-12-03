@@ -13,6 +13,7 @@ name = "telemetry"
 [features]
 default = ["http", "sqlite", "tracing"]
 http = ["telemetry-core/http"]
+protobuf = ["http", "telemetry-core/protobuf"]
 sqlite = ["telemetry-core/sqlite"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
 

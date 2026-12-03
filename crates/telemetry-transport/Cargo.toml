@@ -7,10 +7,14 @@ license.workspace = true
 
 [features]
 default = []
-http = ["dep:reqwest"]
+http = ["dep:reqwest", "dep:flate2"]
+protobuf = ["http", "dep:opentelemetry-proto", "dep:prost"]
 
 [dependencies]
 telemetry-schema = { path = "../telemetry-schema" }
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
+flate2 = { version = "1.1", optional = true }
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"], optional = true }
+prost = { version = "=0.14.4", default-features = false, features = ["std"], optional = true }

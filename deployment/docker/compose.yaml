@@ -1,0 +1,40 @@
+name: telemetrics
+
+services:
+  server:
+    image: ${TELEMETRY_IMAGE:?Set TELEMETRY_IMAGE to the loaded release image}
+    pull_policy: never
+    network_mode: host
+    env_file:
+      - ${TELEMETRY_ENV_FILE:?Set TELEMETRY_ENV_FILE to the server environment file}
+    environment:
+      TELEMETRY_BIND: 127.0.0.1:4318
+      TELEMETRY_JOURNAL_PATH: /var/lib/telemetry/journal.sqlite
+      TELEMETRY_ARCHIVE_DIRECTORY: /var/lib/telemetry/archive
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    mem_limit: 512m
+    pids_limit: 64
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - type: volume
+        source: state
+        target: /var/lib/telemetry
+      - type: bind
+        source: ${TELEMETRY_CONFIG_DIR:?Set TELEMETRY_CONFIG_DIR to the private config directory}
+        target: /run/telemetry-config
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  state:

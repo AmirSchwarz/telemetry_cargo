@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Native telemetry JSON command v1",
+  "description": "Input for the native SDK command dispatcher. The SDK also applies consent, event registry, app context registration, and runtime limits.",
+  "type": "object",
+  "required": ["op"],
+  "oneOf": [
+    {
+      "properties": {
+        "op": {"const": "set_consent"},
+        "category": {"$ref": "#/$defs/category"},
+        "enabled": {"type": "boolean"}
+      },
+      "required": ["category", "enabled"]
+    },
+    {
+      "properties": {
+        "op": {"const": "event"},
+        "name": {"type": "string"},
+        "properties": {"type": "object"}
+      },
+      "required": ["name", "properties"]
+    },
+    {
+      "properties": {
+        "op": {"const": "register_event"},
+        "definition": {"$ref": "#/$defs/event_definition"}
+      },
+      "required": ["definition"]
+    },
+    {
+      "properties": {
+        "op": {"const": "action"},
+        "id": {"type": "string"},
+        "result": {
+          "enum": ["success", "failure", "cancelled"]
+        }
+      },
+      "required": ["id", "result"]
+    },
+    {
+      "properties": {
+        "op": {"const": "capture_error"},
+        "code": {"type": "string"},
+        "message": {"type": "string"}
+      },
+      "required": ["code", "message"]
+    },
+    {
+      "properties": {
+        "op": {"const": "enable_windowed_metrics"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "register_error_grouping_key"},
+        "key": {"$ref": "#/$defs/identifier"}
+      },
+      "required": ["key"]
+    },
+    {
+      "properties": {
+        "op": {"const": "register_error_context"},
+        "key": {"$ref": "#/$defs/identifier"},
+        "value": {"$ref": "#/$defs/identifier"}
+      },
+      "required": ["key", "value"]
+    },
+    {
+      "properties": {
+        "op": {"const": "report_error"},
+        "report": {"$ref": "#/$defs/error_report"}
+      },
+      "required": ["report"]
+    },
+    {
+      "properties": {
+        "op": {"const": "report_grouped_error"},
+        "key": {"type": "string"},
+        "report": {"$ref": "#/$defs/error_report"}
+      },
+      "required": ["key", "report"]
+    },
+    {
+      "properties": {
+        "op": {"const": "report_error_with_context"},
+        "key": {"type": "string"},
+        "value": {"type": "string"},
+        "report": {"$ref": "#/$defs/error_report"}
+      },
+      "required": ["key", "value", "report"]
+    },
+    {
+      "properties": {
+        "op": {"const": "report_diagnostic"},
+        "report": {"$ref": "#/$defs/diagnostic_report"}
+      },
+      "required": ["report"]
+    },
+    {
+      "properties": {
+        "op": {"const": "set_diagnostic_sampling"},
+        "info_every": {"$ref": "#/$defs/sampling_period"},
+        "warn_every": {"$ref": "#/$defs/sampling_period"}
+      },
+      "required": ["info_every", "warn_every"]
+    },
+    {
+      "properties": {
+        "op": {"const": "local_diagnostic_counts"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "increment"},
+        "name": {"type": "string"},
+        "amount": {"type": "number"}
+      },
+      "required": ["name", "amount"]
+    },
+    {
+      "properties": {
+        "op": {"const": "screen_enter"},
+        "id": {"type": "string"}
+      },
+      "required": ["id"]
+    },
+    {
+      "properties": {
+        "op": {"const": "screen_leave"},
+        "id": {"type": "string"}
+      },
+      "required": ["id"]
+    },
+    {
+      "properties": {
+        "op": {"const": "workflow_start"},
+        "name": {"type": "string"}
+      },
+      "required": ["name"]
+    },
+    {
+      "properties": {
+        "op": {"const": "workflow_step"},
+        "id": {"type": "string"},
+        "step": {"type": "string"}
+      },
+      "required": ["id", "step"]
+    },
+    {
+      "properties": {
+        "op": {"const": "workflow_end"},
+        "id": {"type": "string"},
+        "outcome": {
+          "enum": ["complete", "cancelled", "failed", "timeout"]
+        }
+      },
+      "required": ["id", "outcome"]
+    },
+    {
+      "properties": {
+        "op": {"const": "span"},
+        "name": {"type": "string"},
+        "duration_ms": {"type": "number"},
+        "consent_epoch": {
+          "oneOf": [
+            {"$ref": "#/$defs/uint64"},
+            {"type": "null"}
+          ]
+        }
+      },
+      "required": ["name", "duration_ms"]
+    },
+    {
+      "properties": {
+        "op": {"const": "lifecycle"},
+        "window_id": {"type": "string"},
+        "visible": {"type": "boolean"},
+        "focused": {"type": "boolean"}
+      },
+      "required": ["window_id", "visible", "focused"]
+    },
+    {
+      "properties": {
+        "op": {"const": "interaction"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "suspend"},
+        "suspended": {"type": "boolean"}
+      },
+      "required": ["suspended"]
+    },
+    {
+      "properties": {
+        "op": {"const": "checkpoint"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "flush"},
+        "timeout_ms": {"$ref": "#/$defs/timeout_ms"}
+      },
+      "required": ["timeout_ms"]
+    },
+    {
+      "properties": {
+        "op": {"const": "shutdown"},
+        "timeout_ms": {"$ref": "#/$defs/timeout_ms"}
+      },
+      "required": ["timeout_ms"]
+    },
+    {
+      "properties": {
+        "op": {"const": "diagnostics"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "aggregates"}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "capabilities"}
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "identifier": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,96}$"},
+    "category": {
+      "enum": [
+        "essential_operations",
+        "diagnostics",
+        "performance",
+        "usage_aggregate",
+        "usage_session",
+        "extended_support"
+      ]
+    },
+    "event_definition": {
+      "type": "object",
+      "required": ["name", "category", "properties"],
+      "properties": {
+        "name": {"type": "string"},
+        "category": {"$ref": "#/$defs/category"},
+        "properties": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/property_rule"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "property_rule": {
+      "oneOf": [
+        {
+          "enum": ["identifier", "number", "boolean", "redacted_text"]
+        },
+        {
+          "type": "object",
+          "required": ["enum"],
+          "properties": {
+            "enum": {
+              "type": "array",
+              "items": {"type": "string"}
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "error_report": {
+      "type": "object",
+      "required": ["code", "component", "operation", "severity", "recoverability"],
+      "properties": {
+        "code": {"type": "string"},
+        "component": {"type": "string"},
+        "operation": {"type": "string"},
+        "severity": {
+          "enum": ["error", "critical", "fatal"]
+        },
+        "recoverability": {
+          "enum": ["unknown", "recoverable", "unrecoverable"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "diagnostic_report": {
+      "type": "object",
+      "required": ["code", "component", "operation", "severity", "recoverability"],
+      "properties": {
+        "code": {"type": "string"},
+        "component": {"type": "string"},
+        "operation": {"type": "string"},
+        "severity": {
+          "enum": ["trace", "debug", "info", "warn"]
+        },
+        "recoverability": {
+          "enum": ["unknown", "recoverable", "unrecoverable"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sampling_period": {"type": "integer", "minimum": 1, "maximum": 1024},
+    "uint64": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000}
+  }
+}

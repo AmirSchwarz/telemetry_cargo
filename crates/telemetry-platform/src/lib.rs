@@ -5,6 +5,8 @@
 //! device, or sample machine-wide resources. Sampling requires the
 //! `process-metrics` feature and an explicit call; it never runs automatically.
 
+pub mod crash;
+
 use serde::Serialize;
 use std::{fmt, time::Instant};
 

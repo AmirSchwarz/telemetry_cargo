@@ -1,0 +1,10 @@
+Telemetry SDK and server (telemetry_cargo)
+
+First-party source in this version is licensed under GNU AGPL v3.0 only.
+The license text is in LICENSE. The owner confirmed authority to relicense
+the first-party SDK and bindings.
+
+Earlier Apache-2.0 versions remain available under their original terms.
+The Apache license text is preserved in LICENSES/Apache-2.0.txt. Existing
+Apache grants and applicable copyright, attribution, and third-party
+notices are preserved. Dependencies are subject to their own licenses.

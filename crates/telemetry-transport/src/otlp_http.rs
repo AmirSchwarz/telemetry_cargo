@@ -1,7 +1,8 @@
 use crate::{
-    otlp_requests, DeliveryReport, OtlpRequest, Transport, TransportError, MAX_BATCH_BYTES,
-    MAX_REQUEST_TIMEOUT,
+    otlp::otlp_requests_with_metric_delivery_ids, DeliveryReport, OtlpRequest, Transport,
+    TransportError, MAX_BATCH_BYTES, MAX_REQUEST_TIMEOUT,
 };
+use flate2::{write::GzEncoder, Compression};
 use reqwest::{
     blocking::{Client, Response},
     header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, RETRY_AFTER},
@@ -9,20 +10,23 @@ use reqwest::{
     Url,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt,
     io::{Read, Write},
     net::IpAddr,
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use telemetry_schema::Event;
+use telemetry_schema::{
+    now_unix_ms, validate_id, Event, RemoteSettings, MAX_REMOTE_SETTINGS_BYTES,
+    REMOTE_SETTINGS_PATH,
+};
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 16;
 const MAX_HEADER_BYTES: usize = 8192;
 
-/// OTLP/HTTP JSON exporter for logs, metrics and traces.
+/// OTLP/HTTP exporter for logs, metrics and traces. JSON is the default encoding.
 ///
 /// `endpoint` is a collector base URL. Signal-specific paths are appended to
 /// this base. Credentials belong in the bounded header map or bearer token,
@@ -33,6 +37,42 @@ pub struct OtlpHttpTransport {
     endpoint: Url,
     headers: HeaderMap,
     allow_insecure_loopback: bool,
+    gzip_requests: bool,
+    metric_delivery_ids: bool,
+    encoding: Encoding,
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Json,
+    #[cfg(feature = "protobuf")]
+    Protobuf,
+}
+
+impl Encoding {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            #[cfg(feature = "protobuf")]
+            Self::Protobuf => crate::otlp_protobuf::CONTENT_TYPE,
+        }
+    }
+
+    fn encode(self, request: &OtlpRequest, limit: usize) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Json => {
+                let mut body = BoundedBody {
+                    bytes: Vec::new(),
+                    limit,
+                };
+                serde_json::to_writer(&mut body, &request.body)
+                    .map_err(|_| TransportError::permanent("OTLP batch exceeds encoding budget"))?;
+                Ok(body.bytes)
+            }
+            #[cfg(feature = "protobuf")]
+            Self::Protobuf => crate::otlp_protobuf::encode(request, limit),
+        }
+    }
 }
 
 impl fmt::Debug for OtlpHttpTransport {
@@ -57,7 +97,112 @@ impl OtlpHttpTransport {
             endpoint,
             headers,
             allow_insecure_loopback,
+            gzip_requests: false,
+            metric_delivery_ids: false,
+            encoding: Encoding::Json,
         })
+    }
+
+    /// Enable gzip request bodies for collectors that support gzip.
+    /// Bodies that do not shrink are sent without compression.
+    pub fn with_gzip(mut self) -> Self {
+        self.gzip_requests = true;
+        self
+    }
+
+    /// Attach stable SDK delivery IDs to metric datapoints for receivers that
+    /// consume the extension as ingestion metadata, such as telemetry-server.
+    /// Other collectors may interpret the ID as a high-cardinality dimension.
+    pub fn with_metric_delivery_ids(mut self) -> Self {
+        self.metric_delivery_ids = true;
+        self
+    }
+
+    /// Use OTLP/HTTP binary Protobuf for requests and success responses.
+    /// Enable it only when the configured receiver supports Protobuf.
+    /// Each request is limited to 512 KiB before optional gzip compression.
+    #[cfg(feature = "protobuf")]
+    pub fn with_protobuf(mut self) -> Self {
+        self.encoding = Encoding::Protobuf;
+        self
+    }
+
+    /// Fetch settings from the configured OTLP origin with its authorization.
+    /// This blocking call sends no telemetry. Call it from a host background thread.
+    pub fn fetch_remote_settings(
+        &self,
+        expected_app_id: &str,
+        timeout: Duration,
+    ) -> Result<RemoteSettings, TransportError> {
+        if validate_id(expected_app_id).is_err() {
+            return Err(TransportError::permanent(
+                "invalid remote settings app identity",
+            ));
+        }
+        if !self.headers.contains_key(AUTHORIZATION) {
+            return Err(TransportError::permanent(
+                "remote settings require OTLP authorization",
+            ));
+        }
+        let started = Instant::now();
+        let timeout = timeout.min(MAX_REQUEST_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(transient("remote settings request deadline expired"));
+        }
+        let client = self.client()?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(transient("remote settings request deadline expired"));
+        }
+        let response = client
+            .get(self.url_with_path(REMOTE_SETTINGS_PATH))
+            .timeout(remaining)
+            .headers(self.headers.clone())
+            .header("accept", "application/json")
+            .header("cache-control", "no-cache")
+            .send()
+            .map_err(|_| transient("remote settings request failed"))?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            let retryable =
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            let retry_after = retryable
+                .then(|| {
+                    response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(super::http::parse_retry_after)
+                })
+                .flatten();
+            return Err(TransportError {
+                message: format!("remote settings request returned HTTP {}", status.as_u16()),
+                retryable,
+                retry_after,
+            });
+        }
+        if !is_response_content_type(&response, "application/json") {
+            return Err(TransportError::permanent(
+                "invalid remote settings response content type",
+            ));
+        }
+        let mut body = Vec::new();
+        response
+            .take((MAX_REMOTE_SETTINGS_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|_| transient("remote settings response could not be read"))?;
+        RemoteSettings::decode_json(&body, expected_app_id, now_unix_ms())
+            .map_err(|error| TransportError::permanent(error.0))
+    }
+
+    fn url_with_path(&self, path: &str) -> Url {
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!(
+            "{}{}",
+            self.endpoint.path().trim_end_matches('/'),
+            path
+        ));
+        url
     }
 
     fn client(&self) -> Result<&Client, TransportError> {
@@ -84,21 +229,20 @@ impl OtlpHttpTransport {
         &self,
         request: &OtlpRequest,
         body: Vec<u8>,
+        compressed: bool,
         timeout: Duration,
     ) -> Result<usize, TransportError> {
         let client = self.client()?;
-        let mut url = self.endpoint.clone();
-        url.set_path(&format!(
-            "{}{}",
-            self.endpoint.path().trim_end_matches('/'),
-            request.path
-        ));
-        let response = client
-            .post(url)
+        let mut builder = client
+            .post(self.url_with_path(&request.path))
             .timeout(timeout)
             .headers(self.headers.clone())
-            .header("content-type", "application/json")
-            .header("accept", "application/json")
+            .header("content-type", self.encoding.content_type())
+            .header("accept", self.encoding.content_type());
+        if compressed {
+            builder = builder.header("content-encoding", "gzip");
+        }
+        let response = builder
             .body(body)
             .send()
             .map_err(|_| transient("OTLP request failed"))?;
@@ -120,7 +264,7 @@ impl OtlpHttpTransport {
                 retry_after,
             });
         }
-        read_response(response, request)
+        read_response(response, request, self.encoding)
     }
 }
 
@@ -138,40 +282,78 @@ impl Transport for OtlpHttpTransport {
         if timeout.is_zero() {
             return failed_report(transient("OTLP export deadline expired"));
         }
-        let requests = match otlp_requests(events) {
-            Ok(requests) => requests,
-            Err(error) => return reject_all(events, error),
-        };
+        let requests =
+            match otlp_requests_with_metric_delivery_ids(events.iter(), self.metric_delivery_ids) {
+                Ok(requests) => requests,
+                Err(error) => return reject_all(events, error),
+            };
         // Check and serialize the entire mixed-signal attempt before networking,
         // so an oversized later signal cannot cause a partly sent request set.
         let mut remaining_budget = MAX_BATCH_BYTES;
         let mut encoded = Vec::with_capacity(requests.len());
-        for request in requests {
-            let mut body = BoundedBody {
-                bytes: Vec::new(),
-                limit: remaining_budget,
+        let mut pending = VecDeque::from(requests);
+        #[cfg(feature = "protobuf")]
+        let mut event_index = None;
+        while let Some(request) = pending.pop_front() {
+            let body = match self.encoding.encode(&request, remaining_budget) {
+                Ok(body) => body,
+                Err(error) => return reject_all(events, error),
             };
-            if serde_json::to_writer(&mut body, &request.body).is_err() {
-                return reject_all(
-                    events,
-                    TransportError::permanent("OTLP batch exceeds encoding budget"),
-                );
+            #[cfg(feature = "protobuf")]
+            if matches!(self.encoding, Encoding::Protobuf)
+                && body.len() > crate::otlp_protobuf::MAX_REQUEST_BYTES
+            {
+                if request.event_ids.len() < 2 {
+                    return reject_all(
+                        events,
+                        TransportError::permanent("OTLP Protobuf event exceeds request size limit"),
+                    );
+                }
+                let index = event_index.get_or_insert_with(|| {
+                    events
+                        .iter()
+                        .map(|event| (event.event_id.as_str(), event))
+                        .collect::<BTreeMap<_, _>>()
+                });
+                let half_size = request.event_ids.len().div_ceil(2);
+                // Replace this signal request in place, preserving the original
+                // order of both events and signals. All future requests still
+                // have to fit the common precompression budget before any send.
+                for part in request.event_ids.chunks(half_size).rev() {
+                    let events_in_part = part.iter().map(|id| index[id.as_str()]);
+                    let split = match otlp_requests_with_metric_delivery_ids(
+                        events_in_part,
+                        self.metric_delivery_ids,
+                    ) {
+                        Ok(split) => split,
+                        Err(error) => return reject_all(events, error),
+                    };
+                    for split_request in split.into_iter().rev() {
+                        pending.push_front(split_request);
+                    }
+                }
+                continue;
             }
-            remaining_budget -= body.bytes.len();
-            encoded.push((request, body.bytes));
+            remaining_budget -= body.len();
+            let compressed = self.gzip_requests.then(|| gzip_if_smaller(&body)).flatten();
+            let (body, compressed) = match compressed {
+                Some(bytes) => (bytes, true),
+                None => (body, false),
+            };
+            encoded.push((request, body, compressed));
         }
         // Include lazy runtime/client construction in the shared deadline.
         if let Err(error) = self.client() {
             return failed_report(error);
         }
         let mut report = DeliveryReport::default();
-        for (request, body) in encoded {
+        for (request, body, compressed) in encoded {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 record_error(&mut report, transient("OTLP export deadline expired"));
                 break;
             }
-            match self.send_request(&request, body, remaining) {
+            match self.send_request(&request, body, compressed, remaining) {
                 Ok(rejected) => {
                     report.consumed.extend(request.event_ids);
                     report.rejected += rejected;
@@ -340,7 +522,28 @@ fn forbidden_header(name: &str) -> bool {
         )
 }
 
-fn read_response(response: Response, request: &OtlpRequest) -> Result<usize, TransportError> {
+fn is_response_content_type(response: &Response, expected: &str) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
+fn read_response(
+    response: Response,
+    request: &OtlpRequest,
+    encoding: Encoding,
+) -> Result<usize, TransportError> {
+    #[cfg(feature = "protobuf")]
+    if matches!(encoding, Encoding::Protobuf)
+        && !is_response_content_type(&response, encoding.content_type())
+    {
+        return Err(TransportError::permanent(
+            "invalid OTLP success response content type",
+        ));
+    }
     let mut body = Vec::new();
     // Reqwest decompresses before Read, so this also bounds compressed bodies.
     response
@@ -352,11 +555,15 @@ fn read_response(response: Response, request: &OtlpRequest) -> Result<usize, Tra
             "OTLP response exceeds size limit",
         ));
     }
-    parse_response(&body, request)
-}
-
-fn parse_response(body: &[u8], request: &OtlpRequest) -> Result<usize, TransportError> {
-    crate::parse_otlp_response(body, request.signal, request.event_ids.len())
+    match encoding {
+        Encoding::Json => {
+            crate::parse_otlp_response(&body, request.signal, request.event_ids.len())
+        }
+        #[cfg(feature = "protobuf")]
+        Encoding::Protobuf => {
+            crate::otlp_protobuf::parse_response(&body, request.signal, request.event_ids.len())
+        }
+    }
 }
 
 fn transient(message: &str) -> TransportError {
@@ -392,6 +599,18 @@ fn record_error(report: &mut DeliveryReport, error: TransportError) {
     }
 }
 
+fn gzip_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    // Limit encoded bytes to less than the original. This also keeps the same
+    // total request budget whether the collector accepts gzip or only JSON.
+    let output = BoundedBody {
+        bytes: Vec::new(),
+        limit: body.len().checked_sub(1)?,
+    };
+    let mut encoder = GzEncoder::new(output, Compression::fast());
+    encoder.write_all(body).ok()?;
+    Some(encoder.finish().ok()?.bytes)
+}
+
 struct BoundedBody {
     bytes: Vec<u8>,
     limit: usize,
@@ -414,6 +633,7 @@ impl Write for BoundedBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::otlp_requests;
     use serde_json::{json, Value};
     use std::{
         net::TcpListener,
@@ -460,7 +680,8 @@ mod tests {
 
     struct Reply {
         status: u16,
-        body: String,
+        body: Vec<u8>,
+        content_type: &'static str,
         extra: String,
         delay: Duration,
     }
@@ -469,14 +690,30 @@ mod tests {
         fn ok(body: &str) -> Self {
             Self {
                 status: 200,
-                body: body.to_owned(),
+                body: body.as_bytes().to_vec(),
+                content_type: "application/json",
                 extra: String::new(),
                 delay: Duration::ZERO,
+            }
+        }
+        #[cfg(feature = "protobuf")]
+        fn protobuf(body: Vec<u8>) -> Self {
+            Self {
+                body,
+                content_type: crate::otlp_protobuf::CONTENT_TYPE,
+                ..Self::ok("")
             }
         }
     }
 
     fn server(replies: Vec<Reply>) -> (String, Receiver<String>, JoinHandle<()>) {
+        capture_server(replies, |request| String::from_utf8(request).unwrap())
+    }
+
+    fn capture_server<T: Send + 'static>(
+        replies: Vec<Reply>,
+        capture: impl Fn(Vec<u8>) -> T + Send + 'static,
+    ) -> (String, Receiver<T>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -500,7 +737,7 @@ mod tests {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut request = Vec::new();
-                let required = loop {
+                let (header_end, required) = loop {
                     let mut chunk = [0; 2048];
                     let count = stream.read(&mut chunk).unwrap();
                     assert!(count > 0);
@@ -511,11 +748,8 @@ mod tests {
                         let length: usize = header
                             .lines()
                             .find_map(|line| line.strip_prefix("content-length:"))
-                            .unwrap()
-                            .trim()
-                            .parse()
-                            .unwrap();
-                        break end + 4 + length;
+                            .map_or(0, |length| length.trim().parse().unwrap());
+                        break (end + 4, end + 4 + length);
                     }
                 };
                 while request.len() < required {
@@ -524,13 +758,26 @@ mod tests {
                     assert!(count > 0);
                     request.extend_from_slice(&chunk[..count]);
                 }
-                let _ = sender.send(String::from_utf8(request).unwrap());
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                if headers.lines().any(|line| line == "content-encoding: gzip") {
+                    let mut decoded = Vec::new();
+                    flate2::read::GzDecoder::new(&request[header_end..])
+                        .take(MAX_BATCH_BYTES as u64 + 1)
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                    assert!(decoded.len() <= MAX_BATCH_BYTES);
+                    request.truncate(header_end);
+                    request.extend_from_slice(&decoded);
+                }
+                let _ = sender.send(capture(request));
                 thread::sleep(reply.delay);
                 let response = format!(
-                    "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
-                    reply.status, reply.body.len(), reply.extra, reply.body
+                    "HTTP/1.1 {} Test\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
+                    reply.status, reply.content_type, reply.body.len(), reply.extra
                 );
-                let _ = stream.write_all(response.as_bytes());
+                if stream.write_all(response.as_bytes()).is_ok() {
+                    let _ = stream.write_all(&reply.body);
+                }
             }
         });
         (base, receiver, handle)
@@ -658,7 +905,350 @@ mod tests {
             assert!(request.contains("authorization: public-ingestion-key\r\n"));
             assert!(request.contains("content-type: application/json\r\n"));
             assert!(!request.contains("Bearer public-ingestion-key"));
+            assert!(!request.contains("content-encoding: gzip"));
         }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn fetches_authenticated_remote_settings_without_telemetry() {
+        let settings = RemoteSettings {
+            schema_version: telemetry_schema::REMOTE_SETTINGS_SCHEMA_VERSION,
+            app_id: "otlp.test".to_owned(),
+            revision: 3,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            upload_interval_ms: 120_000,
+            batch_size: 64,
+        };
+        let payload = serde_json::to_string(&settings).unwrap();
+        let (base, requests, handle) = server(vec![
+            Reply::ok(&payload),
+            Reply::ok(&" ".repeat(MAX_REMOTE_SETTINGS_BYTES + 1)),
+        ]);
+        let exporter = OtlpHttpTransport::new(
+            &format!("{base}/otlp/"),
+            Some("test-ingestion-token".into()),
+            BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            exporter
+                .fetch_remote_settings("otlp.test", Duration::from_secs(2))
+                .unwrap(),
+            settings
+        );
+        let oversized = exporter
+            .fetch_remote_settings("otlp.test", Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(
+            oversized.message,
+            "remote settings response exceeds size limit"
+        );
+        assert!(!oversized.retryable);
+        for _ in 0..2 {
+            let request = requests.recv().unwrap();
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("GET /otlp/v1/config HTTP/1.1\r\n"));
+            assert!(headers.contains("authorization: Bearer test-ingestion-token\r\n"));
+            assert!(headers.contains("accept: application/json\r\n"));
+            assert!(body.is_empty());
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn validates_remote_settings_app_and_classifies_retry_status() {
+        let payload = json!({
+            "schema_version": 1,
+            "app_id": "other.app",
+            "revision": 1,
+            "expires_at_unix_ms": now_unix_ms() + 60_000,
+            "upload_interval_ms": 120_000,
+            "batch_size": 64,
+        })
+        .to_string();
+        let mut retry = Reply::ok("{}");
+        retry.status = 503;
+        retry.extra = "Retry-After: 6\r\n".to_owned();
+        let (base, _, handle) = server(vec![Reply::ok(&payload), retry]);
+        let exporter = OtlpHttpTransport::new(
+            &base,
+            Some("test-ingestion-token".into()),
+            BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        let wrong_app = exporter
+            .fetch_remote_settings("otlp.test", Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(wrong_app.message, "remote settings app identity mismatch");
+        assert!(!wrong_app.retryable);
+        let retry = exporter
+            .fetch_remote_settings("otlp.test", Duration::from_secs(2))
+            .unwrap_err();
+        assert!(retry.retryable);
+        assert_eq!(retry.retry_after, Some(Duration::from_secs(6)));
+        let unauthenticated = transport(&base)
+            .fetch_remote_settings("otlp.test", Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(
+            unauthenticated.message,
+            "remote settings require OTLP authorization"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn gzip_requests_preserve_json_and_signal_delivery_reports() {
+        let mut retry = Reply::ok("{}");
+        retry.status = 503;
+        retry.extra = "Retry-After: 7\r\n".into();
+        let (base, requests, handle) = server(vec![Reply::ok("{}"), retry]);
+        let events = [error_event(1), metric_event(2)];
+        let exporter = transport(&base).with_gzip();
+        let expected = otlp_requests(&events).unwrap();
+        let report = exporter.send_report(&events, Duration::from_secs(2));
+        assert_eq!(report.consumed, [events[0].event_id.clone()]);
+        assert_eq!(report.rejected, 0);
+        let error = report.error.unwrap();
+        assert!(error.retryable);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
+        for expected in expected {
+            let actual = requests.recv().unwrap();
+            let (headers, body) = actual.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with(&format!("POST {} HTTP/1.1\r\n", expected.path)));
+            assert!(headers.lines().any(|line| line == "content-encoding: gzip"));
+            assert!(headers
+                .lines()
+                .any(|line| line == "content-type: application/json"));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected.body);
+        }
+        assert!(gzip_if_smaller(b"{}").is_none());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn opt_in_metric_delivery_id_survives_http_retry() {
+        let mut retry = Reply::ok("{}");
+        retry.status = 503;
+        let (base, requests, handle) = server(vec![retry, Reply::ok("{}")]);
+        let exporter = transport(&base).with_metric_delivery_ids();
+        let event = metric_event(1);
+        let events = std::slice::from_ref(&event);
+
+        let report = exporter.send_report(events, Duration::from_secs(2));
+        assert!(report.consumed.is_empty());
+        assert_eq!(report.rejected, 0);
+        assert!(report.error.unwrap().retryable);
+
+        let report = exporter.send_report(events, Duration::from_secs(2));
+        assert_eq!(report.consumed, std::slice::from_ref(&event.event_id));
+        assert_eq!(report.rejected, 0);
+        assert!(report.error.is_none());
+
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        let (headers, body) = first.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("POST /v1/metrics HTTP/1.1\r\n"));
+        assert_eq!(body, second.split_once("\r\n\r\n").unwrap().1);
+        let body: Value = serde_json::from_str(body).unwrap();
+        let attrs = &body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]
+            ["dataPoints"][0]["attributes"];
+        assert_eq!(
+            attrs[1],
+            json!({"key": "telemetry.delivery_id", "value": {"stringValue": event.event_id}})
+        );
+        handle.join().unwrap();
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn protobuf_requests_compose_with_gzip_delivery_ids_and_partial_success() {
+        use opentelemetry_proto::tonic::{
+            collector::{
+                logs::v1::ExportLogsServiceRequest,
+                metrics::v1::{
+                    ExportMetricsPartialSuccess, ExportMetricsServiceRequest,
+                    ExportMetricsServiceResponse,
+                },
+                trace::v1::ExportTraceServiceRequest,
+            },
+            common::v1::any_value,
+            metrics::v1::metric,
+        };
+        use prost::Message;
+
+        let mut retry = Reply::protobuf(Vec::new());
+        retry.status = 503;
+        retry.extra = "Retry-After: 6\r\n".into();
+        let partial = ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: 1,
+                error_message: "test rejection".into(),
+            }),
+        };
+        let (base, requests, handle) = capture_server(
+            vec![
+                retry,
+                Reply::protobuf(Vec::new()),
+                Reply::protobuf(partial.encode_to_vec()),
+                Reply::protobuf(Vec::new()),
+            ],
+            std::convert::identity,
+        );
+        let exporter = transport(&base)
+            .with_protobuf()
+            .with_metric_delivery_ids()
+            .with_gzip();
+        let metric_event = metric_event(2);
+        let report =
+            exporter.send_report(std::slice::from_ref(&metric_event), Duration::from_secs(2));
+        assert!(report.consumed.is_empty());
+        assert_eq!(report.rejected, 0);
+        let error = report.error.unwrap();
+        assert!(error.retryable);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(6)));
+
+        let events = [error_event(1), metric_event, span_event(3)];
+        let report = exporter.send_report(&events, Duration::from_secs(2));
+        assert_eq!(
+            report.consumed,
+            events
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(report.rejected, 1);
+        assert!(!report.error.unwrap().retryable);
+
+        let read = |path| {
+            let request = requests.recv().unwrap();
+            let end = request
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            assert!(headers.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+            assert!(headers.contains("accept: application/x-protobuf\r\n"));
+            assert!(headers.contains("content-type: application/x-protobuf\r\n"));
+            assert!(headers.contains("content-encoding: gzip\r\n"));
+            request[end..].to_vec()
+        };
+
+        let first = read("/v1/metrics");
+        let logs = ExportLogsServiceRequest::decode(read("/v1/logs").as_slice()).unwrap();
+        assert_eq!(logs.resource_logs[0].scope_logs[0].log_records.len(), 1);
+        let retried = read("/v1/metrics");
+        assert_eq!(first, retried);
+        let metrics = ExportMetricsServiceRequest::decode(retried.as_slice()).unwrap();
+        let metric = &metrics.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(metric::Data::Sum(sum)) = &metric.data else {
+            panic!("expected signed delta sum");
+        };
+        let attrs = &sum.data_points[0].attributes;
+        assert!(attrs
+            .iter()
+            .any(|attribute| attribute.key == "telemetry.delivery_id"
+                && attribute.value.as_ref().unwrap().value
+                    == Some(any_value::Value::StringValue(events[1].event_id.clone()))));
+        let traces = ExportTraceServiceRequest::decode(read("/v1/traces").as_slice()).unwrap();
+        assert_eq!(traces.resource_spans[0].scope_spans[0].spans.len(), 1);
+        handle.join().unwrap();
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn splits_large_protobuf_batches_within_the_server_limit() {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use prost::Message;
+
+        let (base, requests, handle) = capture_server(
+            vec![Reply::protobuf(Vec::new()), Reply::protobuf(Vec::new())],
+            std::convert::identity,
+        );
+        let identifier = "x".repeat(96);
+        let properties = json!({
+            "code": identifier,
+            "component": identifier,
+            "operation": identifier,
+            "severity": "critical",
+            "recoverability": "unrecoverable",
+        });
+        let events: Vec<_> = (1..=1024)
+            .map(|id| {
+                let mut event = event(1, "error", properties.clone());
+                event.event_id = format!("00000000-0000-4000-8000-{id:012x}");
+                event
+            })
+            .collect();
+        let report = transport(&base)
+            .with_protobuf()
+            .send_report(&events, Duration::from_secs(2));
+        let ids: Vec<_> = events.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(report.consumed, ids);
+        assert!(report.error.is_none());
+        assert_eq!(report.rejected, 0);
+
+        let mut received_ids = Vec::new();
+        for _ in 0..2 {
+            let request = requests.recv().unwrap();
+            let end = request
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            assert!(request.len() - end <= crate::otlp_protobuf::MAX_REQUEST_BYTES);
+            let request = ExportLogsServiceRequest::decode(&request[end..]).unwrap();
+            let records = &request.resource_logs[0].scope_logs[0].log_records;
+            for record in records {
+                use opentelemetry_proto::tonic::common::v1::any_value::Value;
+                let id = record
+                    .attributes
+                    .iter()
+                    .find(|a| a.key == "telemetry.event_id")
+                    .unwrap();
+                let Some(Value::StringValue(id)) = &id.value.as_ref().unwrap().value else {
+                    panic!("expected event ID");
+                };
+                received_ids.push(id.clone());
+            }
+        }
+        assert_eq!(received_ids, ids);
+        handle.join().unwrap();
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn rejects_one_oversized_protobuf_event_before_network() {
+        let properties: serde_json::Map<String, Value> = (0..128)
+            .map(|index| (format!("value.{index}"), json!("x".repeat(4_096))))
+            .collect();
+        let event = event(1, "custom.event", Value::Object(properties));
+        let report = transport("http://127.0.0.1:1")
+            .with_protobuf()
+            .send_report(&[event], Duration::from_secs(2));
+        assert_eq!(report.rejected, 1);
+        let error = report.error.unwrap();
+        assert_eq!(
+            error.message,
+            "OTLP Protobuf event exceeds request size limit"
+        );
+        assert!(!error.retryable);
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn refuses_empty_success_with_wrong_protobuf_content_type() {
+        let (base, _, handle) = capture_server(vec![Reply::ok("")], std::convert::identity);
+        let report = transport(&base)
+            .with_protobuf()
+            .send_report(&[metric_event(1)], Duration::from_secs(2));
+        assert_eq!(report.rejected, 1);
+        let error = report.error.unwrap();
+        assert_eq!(error.message, "invalid OTLP success response content type");
+        assert!(!error.retryable);
         handle.join().unwrap();
     }
 

@@ -43,3 +43,64 @@ Native C/Python/Node/Dart use core Config without ABI change. Go typed Config an
 ## Verification
 
 Unit/schema fixtures, real local HTTP tests (including auth, response errors, partial acceptance, size limits, timeouts), core retry/partial-ack/consent tests, rebuilt bindings + actual WASM tests. Run a real official OpenTelemetry Collector receiver, send from the SDK, inspect accepted logs/metrics/traces in its file/debug exporter. Provide runnable collector/ClickStack configuration and exact integration instructions. Do not claim a complete OpenTelemetry SDK API or distributed trace context propagation; this is standards-compatible OTLP export with the existing SDK privacy controls. Production TLS/auth remain application/deployment choices.
+
+
+## Structured Rust error reports
+
+`Telemetry::report_error` emits the built-in `error` event after diagnostics
+consent. The Rust report carries a semantic `code`, `component`, `operation`,
+`severity`, and `recoverability`. It accepts no free-form diagnostic message.
+Severity text and number are ERROR 17, CRITICAL 21, or FATAL 24. This uses
+the existing diagnostics queue and event delivery identity. The legacy
+`capture_error(code, message)` payload still records ERROR 17 and a redacted
+message under the existing schema.
+
+Native bindings use an omitted upload interval of 60 seconds and a default
+batch limit of 256. Explicit values take precedence. Browser flush scheduling
+and the signed delta metric wire format are unchanged.
+
+## Optional durable metric delivery IDs
+
+For the bundled ingestion server, a Rust custom OTLP transport can opt in
+with `OtlpHttpTransport::with_metric_delivery_ids()`. This adds the queued
+event UUIDv4 as `telemetry.delivery_id` on each metric point. A retry or a
+different batch boundary keeps the same identity. The server validates the
+attribute, uses it as the app-scoped metric journal key, and excludes it
+from the normalized metric payload. The deduplication horizon is 31 days.
+
+With the Rust SDK's `http` feature, the exporter is available directly
+from the facade:
+
+```rust
+use std::sync::Arc;
+use telemetry::{Config, OtlpHttpTransport, Telemetry};
+
+let config = Config::new("example.app", "1.0.0");
+let token = std::env::var("TELEMETRY_INGESTION_TOKEN").ok();
+let exporter = OtlpHttpTransport::new(
+    "https://telemetry.example.com",
+    token,
+    Default::default(),
+    false,
+)?.with_metric_delivery_ids();
+let sdk = Telemetry::with_transport(config, Arc::new(exporter))?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The default SDK exporter omits this attribute, including when talking to
+external collectors. Metric points submitted without an identity have
+at-least-once delivery semantics.
+
+
+The Rust facade also offers opt-in binary OTLP/HTTP. Enable the
+`protobuf` Cargo feature and call `with_protobuf()` on the same transport
+builder. The receiver must accept `application/x-protobuf`. The client
+splits expanded binary requests at 512 KiB, preserves queued delivery IDs,
+and decodes the signal-specific binary partial-success response.
+
+Rust applications can register a semantic identifier with
+`register_error_grouping_key` and pass it to `report_grouped_error`. The
+server vocabulary for that app must allow the same value under
+`properties.error.grouping_key`. The server uses it in the error
+fingerprint. Grouping registration affects new reporting, and previously
+queued grouped reports can still restore under the normal consent rules.

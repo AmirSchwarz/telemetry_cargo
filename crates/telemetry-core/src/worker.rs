@@ -1,4 +1,4 @@
-use super::{Error, Inner};
+use super::{Error, Inner, NextExport};
 use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
@@ -29,13 +29,19 @@ fn run(weak: Weak<Inner>) {
             return;
         }
         let now = Instant::now();
-        let ready = (state.requested || now >= state.next_export) && now >= state.retry_at;
+        state.remote_settings.expire(now, now_unix_ms());
+        let next_export = state.next_export_at();
+        let ready = (state.requested || now >= next_export) && now >= state.retry_at;
         if !ready {
             let next = if state.requested {
                 state.retry_at
             } else {
-                state.next_export.max(state.retry_at)
+                next_export.max(state.retry_at)
             };
+            let next = state
+                .remote_settings
+                .deadline()
+                .map_or(next, |deadline| next.min(deadline));
             let wait = next
                 .saturating_duration_since(now)
                 .min(Duration::from_secs(60));
@@ -60,7 +66,19 @@ fn run(weak: Weak<Inner>) {
             return;
         }
         let now = Instant::now();
+        state.remote_settings.expire(now, now_unix_ms());
+        if (!state.requested && now < state.next_export_at()) || now < state.retry_at {
+            drop(state);
+            drop(upload_guard);
+            continue;
+        }
         // Consent may have changed while we waited for the upload gate.
+        if state.close_metric_windows(now).is_err() {
+            // A failed queue write leaves that aggregate pending for the next
+            // attempt. Continue to drain records the queue already accepted.
+            state.diagnostics.exporter_failures =
+                state.diagnostics.exporter_failures.saturating_add(1);
+        }
         let allowed = state.gate.allowed_categories();
         if state.queue.retain_categories(&allowed).is_err() {
             state.stopped = true;
@@ -68,7 +86,7 @@ fn run(weak: Weak<Inner>) {
             inner.changed.notify_all();
             return;
         }
-        let batch_size = state.config.batch_size;
+        let batch_size = state.effective_batch_size();
         let before_batch = state.queue.len();
         let mut events = match state.queue.batch(batch_size, now_unix_ms()) {
             Ok(events) => events,
@@ -112,10 +130,10 @@ fn run(weak: Weak<Inner>) {
             state.requested = !state.queue.is_empty();
             if state.queue.is_empty() {
                 state.flush_deadline = None;
-                state.next_export = now + Duration::from_millis(state.config.flush_interval_ms);
+                state.next_export = NextExport::PeriodicSince(now);
             } else {
                 // A rejected first page must not strand valid later rows until the next interval.
-                state.next_export = now;
+                state.next_export = NextExport::At(now);
             }
             state.failures = 0;
             inner.changed.notify_all();
@@ -129,7 +147,7 @@ fn run(weak: Weak<Inner>) {
             if remaining.is_zero() {
                 state.flush_deadline = None;
                 state.requested = false;
-                state.next_export = now + Duration::from_millis(state.config.flush_interval_ms);
+                state.next_export = NextExport::PeriodicSince(now);
                 inner.changed.notify_all();
                 drop(state);
                 drop(upload_guard);
@@ -172,16 +190,18 @@ fn run(weak: Weak<Inner>) {
             .diagnostics
             .dropped
             .saturating_add(report.rejected as u64);
+        let now = Instant::now();
+        state.remote_settings.expire(now, now_unix_ms());
         match report.error {
             None => {
                 state.failures = 0;
-                state.retry_at = Instant::now();
-                state.requested = !state.queue.is_empty();
+                state.retry_at = now;
+                state.requested = !state.queue.is_empty()
+                    && (state.remote_settings.active().is_none() || state.flush_deadline.is_some());
                 if state.queue.is_empty() {
                     state.flush_deadline = None;
                 }
-                state.next_export =
-                    Instant::now() + Duration::from_millis(state.config.flush_interval_ms);
+                state.next_export = NextExport::PeriodicSince(now);
             }
             Some(error) => {
                 state.diagnostics.exporter_failures =
@@ -211,15 +231,14 @@ fn run(weak: Weak<Inner>) {
                     .checked_add(delay)
                     .unwrap_or(Instant::now() + Duration::from_secs(86_400));
                 state.requested = error.retryable;
-                state.next_export = state.retry_at;
+                state.next_export = NextExport::At(state.retry_at);
                 if !error.retryable {
                     state.flush_deadline = None;
                     if state.queue.is_empty() {
                         // No rejected payload remains to retry. Do not penalize
                         // unrelated records collected after this completed batch.
                         state.retry_at = Instant::now();
-                        state.next_export =
-                            state.retry_at + Duration::from_millis(state.config.flush_interval_ms);
+                        state.next_export = NextExport::PeriodicSince(state.retry_at);
                     }
                 }
             }

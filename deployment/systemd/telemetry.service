@@ -1,0 +1,35 @@
+[Unit]
+Description=Telemetry ingestion and archive service
+After=network.target
+
+[Service]
+Type=simple
+User=telemetry
+Group=telemetry
+StateDirectory=telemetry
+StateDirectoryMode=0700
+UMask=0077
+Environment=TELEMETRY_JOURNAL_PATH=/var/lib/telemetry/journal.sqlite
+Environment=TELEMETRY_ARCHIVE_DIRECTORY=/var/lib/telemetry/archive
+EnvironmentFile=/etc/telemetry/server.env
+ExecStartPre=/usr/bin/mkdir -p /var/lib/telemetry/archive
+ExecStart=/usr/local/bin/telemetry-server
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

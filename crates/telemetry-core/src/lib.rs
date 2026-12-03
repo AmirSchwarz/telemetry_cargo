@@ -2,29 +2,41 @@
 mod aggregation;
 mod command;
 mod config;
+mod diagnostic_sampling;
 pub mod lifecycle;
+mod metric_windows;
+mod remote_settings;
 #[cfg(test)]
 mod tests;
 mod worker;
 
 pub use aggregation::{Aggregates, CounterAggregate, SpanAggregate, SPAN_BUCKET_BOUNDS_MS};
 pub use config::Config;
+pub use diagnostic_sampling::LocalDiagnosticCounts;
 pub use telemetry_privacy::Consent;
 pub use telemetry_queue::QueueConfig;
-pub use telemetry_schema::{Category, Event, EventDefinition, Limits, Properties, PropertyRule};
+pub use telemetry_schema::{
+    Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition, Limits, Properties,
+    PropertyRule, RemoteSettings,
+};
+#[cfg(feature = "http")]
+pub use telemetry_transport::OtlpHttpTransport;
 pub use telemetry_transport::{DeliveryReport, ExportProtocol, Transport, TransportError};
 
+use diagnostic_sampling::DiagnosticSampling;
 use lifecycle::Lifecycle;
+use metric_windows::MetricWindows;
+use remote_settings::RemoteSettingsState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use telemetry_privacy::PrivacyGate;
 use telemetry_queue::{EventQueue, MemoryQueue};
-use telemetry_schema::{new_id, now_unix_ms, validate_id, Registry};
+use telemetry_schema::{error_context, new_id, now_unix_ms, validate_id, Registry};
 
 const MAX_STATE_ENTRIES: usize = 256;
 const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -80,6 +92,36 @@ pub enum WorkflowOutcome {
     Timeout,
 }
 
+/// Whether the caller can recover from a reported error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recoverability {
+    Unknown,
+    Recoverable,
+    Unrecoverable,
+}
+
+/// A structured diagnostic. Use application-defined semantic identifiers
+/// for `code`, `component`, and `operation`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ErrorReport<'a> {
+    pub code: &'a str,
+    pub component: &'a str,
+    pub operation: &'a str,
+    pub severity: ErrorSeverity,
+    pub recoverability: Recoverability,
+}
+
+/// A diagnostic below Error with fixed, application-defined labels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiagnosticReport<'a> {
+    pub code: &'a str,
+    pub component: &'a str,
+    pub operation: &'a str,
+    pub severity: DiagnosticSeverity,
+    pub recoverability: Recoverability,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Diagnostics {
     pub queue_depth: usize,
@@ -110,6 +152,9 @@ struct State {
     config: Config,
     gate: PrivacyGate,
     registry: Registry,
+    error_grouping_keys: BTreeSet<String>,
+    error_context: BTreeMap<String, BTreeSet<String>>,
+    diagnostic_sampling: DiagnosticSampling,
     queue: Box<dyn EventQueue>,
     session_id: Option<String>,
     consent_epoch: u64,
@@ -119,15 +164,24 @@ struct State {
     origin: Instant,
     diagnostics: Diagnostics,
     aggregates: Aggregates,
+    metric_windows: Option<MetricWindows>,
     closing: bool,
     stopped: bool,
     requested: bool,
     flush_deadline: Option<Instant>,
-    next_export: Instant,
+    next_export: NextExport,
+    remote_settings: RemoteSettingsState,
     retry_at: Instant,
     failures: u32,
     send_attempt: u64,
     last_permanent_error_attempt: u64,
+}
+
+/// Keep the scheduling anchor so an expiring upload policy cannot delay the
+/// next ordinary export beyond the local interval.
+enum NextExport {
+    PeriodicSince(Instant),
+    At(Instant),
 }
 
 impl Clone for Telemetry {
@@ -168,6 +222,27 @@ impl State {
         }
     }
 
+    fn next_export_at(&self) -> Instant {
+        match self.next_export {
+            NextExport::PeriodicSince(anchor) => {
+                let interval = self
+                    .remote_settings
+                    .active()
+                    .map_or(self.config.flush_interval_ms, |settings| {
+                        settings.upload_interval_ms
+                    });
+                anchor + Duration::from_millis(interval)
+            }
+            NextExport::At(time) => time,
+        }
+    }
+
+    fn effective_batch_size(&self) -> usize {
+        self.remote_settings
+            .active()
+            .map_or(self.config.batch_size, |settings| settings.batch_size)
+    }
+
     fn tick(&self) -> u64 {
         self.origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
@@ -184,13 +259,41 @@ impl State {
     fn emit(
         &mut self,
         name: &str,
+        properties: Properties,
+        workflow_id: Option<String>,
+    ) -> Result<(), Error> {
+        self.emit_at(name, properties, workflow_id, now_unix_ms())
+    }
+
+    fn emit_at(
+        &mut self,
+        name: &str,
         mut properties: Properties,
         workflow_id: Option<String>,
+        occurred_at: u64,
     ) -> Result<(), Error> {
         let definition = self.registry.definition(name).ok_or(Error::UnknownEvent)?;
         if !self.gate.enabled(definition.category) {
             self.diagnostics.denied = self.diagnostics.denied.saturating_add(1);
             return Ok(());
+        }
+        if name == "error" {
+            if properties.get("grouping_key").is_some_and(|value| {
+                value
+                    .as_str()
+                    .is_none_or(|key| !self.error_grouping_keys.contains(key))
+            }) {
+                return Err(Error::InvalidInput("error grouping key is not registered"));
+            }
+            let context =
+                error_context(&properties).map_err(|error| Error::InvalidInput(error.0))?;
+            if context.is_some_and(|(key, value)| {
+                self.error_context
+                    .get(key)
+                    .is_none_or(|values| !values.contains(value))
+            }) {
+                return Err(Error::InvalidInput("error context pair is not registered"));
+            }
         }
         self.gate.sanitize(definition, &mut properties);
         let category = definition.category;
@@ -203,7 +306,7 @@ impl State {
             sdk_version: SDK_VERSION.to_owned(),
             category,
             event_name: name.to_owned(),
-            occurred_at: now_unix_ms(),
+            occurred_at,
             properties,
             session_id: if category == Category::UsageSession {
                 self.session_id.clone()
@@ -215,6 +318,16 @@ impl State {
         self.registry
             .validate(&event, &self.config.limits)
             .map_err(|_| Error::InvalidInput("event violates registry or data limits"))?;
+        if name == "error"
+            && event
+                .properties
+                .get("severity")
+                .and_then(Value::as_str)
+                .and_then(DiagnosticSeverity::from_exported_label)
+                .is_some_and(|severity| !self.diagnostic_sampling.keep(severity))
+        {
+            return Ok(());
+        }
         let dropped = self
             .queue
             .enqueue(event, now_unix_ms())
@@ -246,6 +359,33 @@ impl State {
         }
     }
 
+    fn close_metric_windows(&mut self, now: Instant) -> Result<(), Error> {
+        let Some(mut windows) = self.metric_windows.take() else {
+            return Ok(());
+        };
+        let result = windows.advance(now, |name, properties, end_ms| {
+            match self.emit_at(name, properties, None, end_ms) {
+                Err(Error::InvalidInput(_)) => {
+                    self.diagnostics.dropped = self.diagnostics.dropped.saturating_add(1);
+                    Ok(())
+                }
+                result => result,
+            }
+        });
+        self.metric_windows = Some(windows);
+        result
+    }
+
+    fn validate_metric_name(&self, name: &str) -> Result<(), Error> {
+        validate_id(name).map_err(|_| Error::InvalidInput("invalid metric identifier"))?;
+        if name.len() > self.config.limits.max_string_bytes {
+            return Err(Error::InvalidInput(
+                "metric identifier exceeds string budget",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_span(
         &mut self,
         name: &str,
@@ -269,11 +409,24 @@ impl State {
         } else if self.aggregates.spans.len() >= MAX_STATE_ENTRIES {
             return Err(Error::Capacity);
         }
-        self.emit(
-            "span",
-            props([("name", json!(name)), ("duration_ms", json!(duration_ms))]),
-            None,
-        )?;
+        if self.metric_windows.is_some() {
+            self.validate_metric_name(name)?;
+            self.close_metric_windows(Instant::now())?;
+            self.metric_windows
+                .as_mut()
+                .expect("windowing remains enabled")
+                .aggregates
+                .spans
+                .entry(name.to_owned())
+                .and_modify(|aggregate| aggregate.add(duration_ms))
+                .or_insert_with(|| SpanAggregate::new(duration_ms));
+        } else {
+            self.emit(
+                "span",
+                props([("name", json!(name)), ("duration_ms", json!(duration_ms))]),
+                None,
+            )?;
+        }
         self.aggregates
             .spans
             .entry(name.to_owned())
@@ -288,6 +441,22 @@ fn props(values: impl IntoIterator<Item = (&'static str, Value)>) -> Properties 
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .collect()
+}
+
+fn diagnostic_properties(
+    code: &str,
+    component: &str,
+    operation: &str,
+    severity: impl Serialize,
+    recoverability: Recoverability,
+) -> Properties {
+    props([
+        ("code", json!(code)),
+        ("component", json!(component)),
+        ("operation", json!(operation)),
+        ("severity", json!(severity)),
+        ("recoverability", json!(recoverability)),
+    ])
 }
 
 impl Telemetry {
@@ -405,7 +574,6 @@ impl Telemetry {
         config.otlp_headers.clear();
         config.sqlite_path = None;
         let now = Instant::now();
-        let interval = Duration::from_millis(config.flush_interval_ms);
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 lifecycle: session_enabled.then(|| Lifecycle::new(0, config.idle_threshold_ms)),
@@ -413,6 +581,9 @@ impl Telemetry {
                 config,
                 gate,
                 registry,
+                error_grouping_keys: BTreeSet::new(),
+                error_context: BTreeMap::new(),
+                diagnostic_sampling: DiagnosticSampling::default(),
                 queue,
                 consent_epoch: 0,
                 screens: BTreeMap::new(),
@@ -423,11 +594,13 @@ impl Telemetry {
                     ..Diagnostics::default()
                 },
                 aggregates: Aggregates::default(),
+                metric_windows: None,
                 closing: false,
                 stopped: false,
                 requested: false,
                 flush_deadline: None,
-                next_export: now + interval,
+                next_export: NextExport::PeriodicSince(now),
+                remote_settings: RemoteSettingsState::default(),
                 retry_at: now,
                 failures: 0,
                 send_attempt: 0,
@@ -448,6 +621,22 @@ impl Telemetry {
         self.inner.state.lock().map_err(|_| Error::Poisoned)
     }
 
+    /// Applies a host-fetched upload policy to this instance. Collection and
+    /// consent are separate. On expiry the original local settings apply again.
+    /// Automatic exports under an active policy send one batch per interval.
+    pub fn apply_remote_settings(&self, settings: RemoteSettings) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        let State {
+            remote_settings,
+            config,
+            ..
+        } = &mut *state;
+        remote_settings.apply(settings, config, Instant::now(), now_unix_ms())?;
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
     pub fn set_consent(&self, category: Category, enabled: bool) -> Result<(), Error> {
         let _upload = self.inner.upload_gate.lock().map_err(|_| Error::Poisoned)?;
         let mut state = self.state()?;
@@ -460,8 +649,19 @@ impl Telemetry {
         }
         if !is_enabled {
             match category {
-                Category::UsageAggregate => state.aggregates.counters.clear(),
-                Category::Performance => state.aggregates.spans.clear(),
+                Category::Diagnostics => state.diagnostic_sampling.reset(),
+                Category::UsageAggregate => {
+                    state.aggregates.counters.clear();
+                    if let Some(windows) = &mut state.metric_windows {
+                        windows.aggregates.counters.clear();
+                    }
+                }
+                Category::Performance => {
+                    state.aggregates.spans.clear();
+                    if let Some(windows) = &mut state.metric_windows {
+                        windows.aggregates.spans.clear();
+                    }
+                }
                 _ => {}
             }
         }
@@ -501,6 +701,55 @@ impl Telemetry {
             .map_err(|_| Error::InvalidInput("invalid or duplicate event definition"))
     }
 
+    /// Registers a fixed semantic identifier for this SDK instance.
+    /// Up to 256 labels can be registered. Duplicate registration is harmless.
+    /// Register the label on each new instance before reporting grouped errors.
+    pub fn register_error_grouping_key(&self, key: &str) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        validate_id(key).map_err(|_| Error::InvalidInput("invalid error grouping key"))?;
+        if state.error_grouping_keys.contains(key) {
+            return Ok(());
+        }
+        if state.error_grouping_keys.len() >= MAX_STATE_ENTRIES {
+            return Err(Error::Capacity);
+        }
+        state.error_grouping_keys.insert(key.to_owned());
+        Ok(())
+    }
+
+    /// Registers one fixed context key and value pair on this SDK instance.
+    /// Up to 256 pairs can be registered. Duplicate registration is harmless.
+    pub fn register_error_context(&self, key: &str, value: &str) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        if validate_id(key).is_err() || validate_id(value).is_err() {
+            return Err(Error::InvalidInput("invalid error context pair"));
+        }
+        if state
+            .error_context
+            .get(key)
+            .is_some_and(|values| values.contains(value))
+        {
+            return Ok(());
+        }
+        if state
+            .error_context
+            .values()
+            .map(BTreeSet::len)
+            .sum::<usize>()
+            >= MAX_STATE_ENTRIES
+        {
+            return Err(Error::Capacity);
+        }
+        state
+            .error_context
+            .entry(key.to_owned())
+            .or_default()
+            .insert(value.to_owned());
+        Ok(())
+    }
+
     pub fn event(&self, name: &str, properties: Properties) -> Result<(), Error> {
         let mut state = self.state()?;
         state.open()?;
@@ -534,6 +783,130 @@ impl Telemetry {
         })
     }
 
+    /// Queues a structured error after diagnostic consent is granted.
+    /// No exception text or arbitrary context is accepted.
+    pub fn report_error(&self, report: ErrorReport<'_>) -> Result<(), Error> {
+        self.report_structured_error(report, None, None)
+    }
+
+    /// Queues a structured error with a previously registered grouping key.
+    /// The diagnostic consent setting applies to this report.
+    pub fn report_grouped_error(&self, report: ErrorReport<'_>, key: &str) -> Result<(), Error> {
+        self.report_structured_error(report, Some(key), None)
+    }
+
+    /// Queues a structured error with an exact registered context pair.
+    /// The diagnostic consent setting applies to this report.
+    pub fn report_error_with_context(
+        &self,
+        report: ErrorReport<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), Error> {
+        self.report_structured_error(report, None, Some((key, value)))
+    }
+
+    fn report_structured_error(
+        &self,
+        report: ErrorReport<'_>,
+        grouping_key: Option<&str>,
+        context: Option<(&str, &str)>,
+    ) -> Result<(), Error> {
+        self.builtin(Category::Diagnostics, "error", || {
+            let mut properties = diagnostic_properties(
+                report.code,
+                report.component,
+                report.operation,
+                report.severity,
+                report.recoverability,
+            );
+            if let Some(key) = grouping_key {
+                properties.insert("grouping_key".to_owned(), json!(key));
+            }
+            if let Some((key, value)) = context {
+                properties.insert("context_key".to_owned(), json!(key));
+                properties.insert("context_value".to_owned(), json!(value));
+            }
+            properties
+        })
+    }
+
+    /// Sets the period for deterministic Info and Warn sampling.
+    /// The first eligible report and each Nth report after it are retained.
+    /// Each period is 1 through 1,024. Defaults are 10 for Info and 2 for Warn.
+    pub fn set_diagnostic_sampling(&self, info_every: u32, warn_every: u32) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        if !(1..=1_024).contains(&info_every) || !(1..=1_024).contains(&warn_every) {
+            return Err(Error::InvalidInput(
+                "diagnostic sampling periods must be 1..1024",
+            ));
+        }
+        state.diagnostic_sampling.configure(info_every, warn_every);
+        Ok(())
+    }
+
+    /// Records a consented, structured diagnostic. Trace and Debug increment
+    /// local counters. Info and Warn are subject to the configured sampling.
+    pub fn report_diagnostic(&self, report: DiagnosticReport<'_>) -> Result<(), Error> {
+        let mut state = self.state()?;
+        if !state.eligible(Category::Diagnostics)? {
+            return Ok(());
+        }
+        match report.severity {
+            DiagnosticSeverity::Trace | DiagnosticSeverity::Debug => {
+                for label in [report.code, report.component, report.operation] {
+                    if validate_id(label).is_err()
+                        || label.len() > state.config.limits.max_string_bytes
+                    {
+                        return Err(Error::InvalidInput("invalid local diagnostic identifier"));
+                    }
+                }
+                state.diagnostic_sampling.count_local(report.severity);
+                Ok(())
+            }
+            DiagnosticSeverity::Info | DiagnosticSeverity::Warn => state.emit(
+                "error",
+                diagnostic_properties(
+                    report.code,
+                    report.component,
+                    report.operation,
+                    report.severity,
+                    report.recoverability,
+                ),
+                None,
+            ),
+        }
+    }
+
+    pub fn local_diagnostic_counts(&self) -> LocalDiagnosticCounts {
+        self.state()
+            .map(|state| state.diagnostic_sampling.counts)
+            .unwrap_or_default()
+    }
+
+    /// Exports subsequent increments and spans as consented 60-second UTC
+    /// windows. The cumulative values returned by `aggregates()` are unchanged.
+    /// The open window remains in memory until its time boundary, including
+    /// across explicit flushes. Calling this method again preserves the window.
+    pub fn enable_windowed_metrics(&self) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        const WINDOW_EVENT_BUDGET: usize = 1024;
+        if state.config.limits.max_properties < 14
+            || state.config.limits.max_event_bytes < WINDOW_EVENT_BUDGET
+            || state.config.queue.max_bytes < WINDOW_EVENT_BUDGET
+        {
+            return Err(Error::InvalidConfig(
+                "event or queue limits are too small for metric windows",
+            ));
+        }
+        if state.metric_windows.is_none() {
+            state.metric_windows = Some(MetricWindows::new());
+        }
+        Ok(())
+    }
+
     /// Rejects a nonfinite amount or sum before enqueueing or changing the aggregate.
     pub fn increment(&self, name: &str, amount: f64) -> Result<(), Error> {
         let mut state = self.state()?;
@@ -552,18 +925,33 @@ impl Telemetry {
         } else if state.aggregates.counters.len() >= MAX_STATE_ENTRIES {
             return Err(Error::Capacity);
         }
-        state.emit(
-            "metric.increment",
-            props([("name", json!(name)), ("amount", json!(amount))]),
-            None,
-        )?;
-        let aggregate = state
+        if state.metric_windows.is_some() {
+            state.validate_metric_name(name)?;
+            state.close_metric_windows(Instant::now())?;
+            let counters = &mut state
+                .metric_windows
+                .as_mut()
+                .expect("windowing remains enabled")
+                .aggregates
+                .counters;
+            let aggregate = counters.entry(name.to_owned()).or_default();
+            if !(aggregate.sum + amount).is_finite() {
+                return Err(Error::InvalidInput("counter window exceeds numeric budget"));
+            }
+            aggregate.add(amount);
+        } else {
+            state.emit(
+                "metric.increment",
+                props([("name", json!(name)), ("amount", json!(amount))]),
+                None,
+            )?;
+        }
+        state
             .aggregates
             .counters
             .entry(name.to_owned())
-            .or_default();
-        aggregate.count = aggregate.count.saturating_add(1);
-        aggregate.sum += amount;
+            .or_default()
+            .add(amount);
         Ok(())
     }
 
@@ -767,6 +1155,7 @@ impl Telemetry {
         if !allow_closing {
             state.open()?;
         }
+        state.close_metric_windows(Instant::now())?;
         if state.queue.is_empty() {
             return Ok(());
         }

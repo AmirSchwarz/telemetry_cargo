@@ -26,6 +26,12 @@ sdk.increment('documents.imported', 3);
 sdk.span('document.ocr')();
 assert.equal(sdk.diagnostics().queue_depth, 4);
 assert.throws(() => sdk.event('action', { id: 'search.submit', result: 'success', query: 'secret' }));
+assert.throws(() => sdk.event('error', { code: 'error.test', context_key: 'phase', context_value: 'startup' }));
+assert.throws(() => sdk.event('error', { code: 'error.test', grouping_key: 'unregistered' }));
+assert.throws(() => sdk.event('error', { code: 'error.test', severity: 'warn' }));
+assert.throws(() => sdk.event('metric.counter_window', {
+  name: 'documents.imported', start_ms: 60_000, end_ms: 120_000, count: 1, sum: 3,
+}));
 assert.throws(() => sdk.setConsent('usage_session', true));
 const sent = [];
 let metricAttempts = 0;

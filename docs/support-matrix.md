@@ -10,7 +10,7 @@ Version 0.1 is an unpublished, source-built SDK. Capability discovery describes 
 | Node.js | napi-rs addon and ESM wrapper | Source-built addon. Initialization and every public method dispatch native work asynchronously and return promises. No published platform binaries. |
 | Go | cgo wrapper over the C ABI | Requires cgo, a C toolchain and a matching native library. Pure-Go fallback is not implemented. |
 | Dart/native Flutter | `dart:ffi` wrapper over the C ABI | Requires a matching native library. Application supplies lifecycle and screen events. Mobile binary packaging and automatic Flutter lifecycle plugins are not provided. |
-| Browser | wasm-bindgen subset and JavaScript adapter | Shared schema/privacy/queue logic, memory queue and explicit export. No session/lifecycle, screen or workflow tracking, SQLite, OS process metrics or IndexedDB persistence. |
+| Browser | wasm-bindgen subset and JavaScript adapter | Shared schema/privacy/queue logic, memory queue and explicit JSON export. Session/lifecycle, screen/workflow tracking, SQLite, OS process metrics, IndexedDB and native aggregation commands are unavailable. |
 
 ## Shared native behavior
 
@@ -20,7 +20,7 @@ OTLP/HTTP JSON is the default network protocol. Native and browser exporters use
 
 This is OTLP export compatibility. It does not install OpenTelemetry auto-instrumentation, implement the full OpenTelemetry SDK API, propagate W3C trace context, or create parent/child traces across services. It does not deploy a collector or ClickStack instance.
 
-The native `aggregates()` API exposes bounded local counter and span snapshots. Counter and span maps each allow 256 names and are cleared when the corresponding consent is withdrawn. This local API does not complete the design's later server analytics work.
+The native `aggregates()` API exposes bounded local counter and span snapshots. Counter and span maps each allow 256 names and are cleared when the corresponding consent is withdrawn. The Rust SDK can also opt into 60-second DELTA counter and span histogram exports. Windowed metrics and typed diagnostic reports are available through the native JSON command interface in the [versioned schema](../schemas/commands-v1.schema.json). Language wrappers expose their existing public methods.
 
 Rust, Python and Go APIs can perform synchronous SQLite I/O. Node offloads all native calls; Dart offloads them to an isolate. Framework integration should account for these calling-thread differences.
 
@@ -28,13 +28,13 @@ Lifecycle flags come from the application's UI framework. Running, foreground/vi
 
 The `telemetry-platform` crate's optional `process-metrics` feature reads Linux current-process RSS and cumulative CPU clock ticks. CPU ticks are not CPU percent or seconds; converting them requires the host's clock-tick rate. No automatic sampling is installed. CPU utilization, GPU, energy, native crash dumps and automatic window detection are unsupported.
 
-## Work outside this implementation
+## Platform validation and remaining limits
 
-The design's full definition of done includes services and production validation beyond a client library. This repository does not establish those milestones:
+The server, local DuckDB analysis and read-only MCP aggregates are available in this repository. See the [validation report](validation.md) for synthetic recovery, native Linux and Windows 11 runs, Android emulator and Chromium browser evidence. macOS and iOS runtime validation remain open.
 
-- A deployed collector or ClickStack instance, ClickHouse storage, retention/deletion services, dashboards or read-only MCP.
+- Production deployment, hosted collector/ClickStack persistence and target VPS performance remain unverified.
 - Signed releases, published packages, complete OS/architecture build matrices, mobile store distribution or measured battery/performance budgets.
-- Native crash markers, partial-session restoration after abnormal exit, minidumps or encrypted persistence.
+- The optional Unix marker distinguishes observed Rust panics from otherwise unclean exits. Native fatal signal handlers, partial-session restoration, minidumps and encrypted persistence remain unavailable.
 - Pure-Go collection without cgo, automatic Flutter plugin instrumentation or browser IndexedDB persistence.
 - A guarantee that termination, page close or mobile suspension uploads pending events.
 

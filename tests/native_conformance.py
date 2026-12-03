@@ -60,9 +60,40 @@ class NativeConformance(unittest.TestCase):
                 depths.append(value["queue_depth"])
         self.assertEqual(depths, self.fixture["expected_queue_depths"])
 
+    def test_native_diagnostic_and_window_commands(self):
+        for index, case in enumerate(self.fixture["native_commands"]):
+            command = case["command"]
+            with self.subTest(index=index, operation=command["op"]):
+                status, value = self.command(command)
+                if not case.get("ok", True):
+                    self.assertNotEqual(status, 0)
+                    continue
+                self.assertEqual(status, 0, value)
+                expected = case.get("expected")
+                if expected == {}:
+                    self.assertEqual(value, {})
+                elif expected is not None:
+                    for key, result in expected.items():
+                        self.assertEqual(value[key], result)
+
     def test_unknown_fields_and_utf8_are_rejected(self):
         status, _ = self.command({"op": "increment", "name": "files.imported", "amount": 2, "secret": "discard_me"})
         self.assertNotEqual(status, 0)
+        typed_report = {
+            "code": "import.failed",
+            "component": "documents",
+            "operation": "import",
+            "severity": "error",
+            "recoverability": "unknown",
+        }
+        for command in [
+            {"op": "report_error", "report": typed_report, "message": "discard_me"},
+            {"op": "report_error", "report": {**typed_report, "message": "discard_me"}},
+            {"op": "report_diagnostic", "report": typed_report},
+        ]:
+            with self.subTest(operation=command["op"]):
+                status, _ = self.command(command)
+                self.assertNotEqual(status, 0)
         output = Buffer()
         status = self.lib.telemetry_v1_command(self.handle.value, b"\xff", 1, ctypes.byref(output))
         self.assertNotEqual(status, 0)

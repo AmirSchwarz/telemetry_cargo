@@ -1,0 +1,43 @@
+{
+  "description": "Shared offline binding conformance; every optional category starts disabled",
+  "config": { "app_id": "conformance.app", "app_version": "1.0.0", "flush_interval_ms": 60000 },
+  "commands": [
+    { "op": "action", "id": "search.submit", "result": "success" },
+    { "op": "diagnostics" },
+    { "op": "set_consent", "category": "usage_aggregate", "enabled": true },
+    { "op": "action", "id": "search.submit", "result": "success" },
+    { "op": "increment", "name": "documents.imported", "amount": 3 },
+    { "op": "diagnostics" },
+    { "op": "set_consent", "category": "usage_aggregate", "enabled": false },
+    { "op": "diagnostics" }
+  ],
+  "expected_queue_depths": [0, 2, 0],
+  "native_commands": [
+    {"command": {"op": "report_error", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "error", "recoverability": "recoverable"}}, "expected": {}},
+    {"command": {"op": "diagnostics"}, "expected": {"queue_depth": 0, "denied": 1}},
+    {"command": {"op": "register_error_grouping_key", "key": "temporary-io"}, "expected": {}},
+    {"command": {"op": "register_error_context", "key": "media", "value": "pdf"}, "expected": {}},
+    {"command": {"op": "register_error_context", "key": "transport", "value": "offline"}, "expected": {}},
+    {"command": {"op": "set_consent", "category": "diagnostics", "enabled": true}},
+    {"command": {"op": "report_error", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "error", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_grouped_error", "key": "temporary-io", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "critical", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_error_with_context", "key": "media", "value": "pdf", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "fatal", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_error_with_context", "key": "transport", "value": "pdf", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "fatal", "recoverability": "recoverable"}}, "ok": false},
+    {"command": {"op": "set_diagnostic_sampling", "info_every": 2, "warn_every": 1}},
+    {"command": {"op": "report_diagnostic", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "trace", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_diagnostic", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "debug", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_diagnostic", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "info", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_diagnostic", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "info", "recoverability": "recoverable"}}},
+    {"command": {"op": "report_diagnostic", "report": {"code": "import.failed", "component": "documents", "operation": "import", "severity": "warn", "recoverability": "recoverable"}}},
+    {"command": {"op": "local_diagnostic_counts"}, "expected": {"trace": 1, "debug": 1, "info_sampled_out": 1, "warn_sampled_out": 0}},
+    {"command": {"op": "diagnostics"}, "expected": {"queue_depth": 5}},
+    {"command": {"op": "set_consent", "category": "diagnostics", "enabled": false}},
+    {"command": {"op": "diagnostics"}, "expected": {"queue_depth": 0}},
+    {"command": {"op": "local_diagnostic_counts"}, "expected": {"trace": 0, "debug": 0, "info_sampled_out": 0, "warn_sampled_out": 0}},
+    {"command": {"op": "set_consent", "category": "usage_aggregate", "enabled": true}},
+    {"command": {"op": "enable_windowed_metrics"}, "expected": {}},
+    {"command": {"op": "increment", "name": "documents.imported", "amount": -3}},
+    {"command": {"op": "diagnostics"}, "expected": {"queue_depth": 0}},
+    {"command": {"op": "aggregates"}, "expected": {"counters": {"documents.imported": {"count": 1, "sum": -3.0}}}}
+  ]
+}

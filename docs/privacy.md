@@ -45,3 +45,22 @@ Use public per-app ingestion tokens or keys, never administration credentials. `
 The explicit `legacy_json` protocol retains the previous custom `/v1/telemetry/batches` API and whole-batch acknowledgment behavior. It is not a standard collector endpoint.
 
 The collector/backend still needs authentication, validation, rate limits, quotas, retention and deletion controls. The SDK does not control reverse-proxy access logs or prevent servers from seeing source IP addresses. It does not deploy those services, perform a legal assessment, encrypt SQLite, install fatal-signal handlers or collect minidumps. Consult the original design for those separate requirements.
+
+## Deployment assessment
+
+For each enabled category, record the purpose, collected fields, lawful
+basis, who can query the data, and the retention period. Include the
+reverse proxy, local queues, backups, downloaded archives, and alert
+delivery in the data flow. Where EU rules apply, assess both personal-data
+processing and any storage or access on a user's device under the applicable
+national implementation of ePrivacy. SDK consent controls are an
+implementation mechanism. The deployment assessment covers the app,
+its configuration, and its operators. [European Commission GDPR principles](https://commission.europa.eu/law/law-topic/data-protection/information-business-and-organisations/principles-gdpr_en) [EDPB guidance on terminal equipment](https://www.edpb.europa.eu/system/files/documents/2024-10/edpb_guidelines_202302_technical_scope_art_53_eprivacydirective_v2_en_0.pdf)
+
+Withdrawal stops future collection in the category and removes queued
+records where the SDK controls the queue. An already committed server
+record, a sealed file, a copied export, or an external alert needs
+separate retention and deletion handling. Keep an access and deletion
+procedure for archives, caches, and backups. Operator-configured retention
+applies received-time policy and waits for active leases before physical
+archive deletion.

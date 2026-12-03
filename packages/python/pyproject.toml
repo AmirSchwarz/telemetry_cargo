@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "telemetry-sdk-local"
 version = "0.1.0"
-license = { text = "Apache-2.0" }
+license = { text = "AGPL-3.0-only" }
 description = "Privacy-gated telemetry backed by the shared Rust engine"
 requires-python = ">=3.9"
 

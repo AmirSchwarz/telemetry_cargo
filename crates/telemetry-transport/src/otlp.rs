@@ -9,7 +9,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use telemetry_schema::{validate_envelope, Category, Event, Limits, Registry};
+use telemetry_schema::{
+    diagnostic_otlp_severity, validate_envelope, Category, Event, Limits, Registry, WindowMetric,
+    COUNTER_WINDOW_EVENT, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
+};
 
 const MAX_EVENTS: usize = 1_024;
 const NANOS_PER_MILLISECOND: u64 = 1_000_000;
@@ -84,10 +87,16 @@ impl ResourceKey {
     }
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum MetricKind {
+    Sum,
+    Histogram,
+}
+
 #[derive(Default)]
 struct ResourceRecords {
     logs: Vec<Value>,
-    metrics: BTreeMap<String, Vec<Value>>,
+    metrics: BTreeMap<(String, MetricKind), Vec<Value>>,
     traces: Vec<Value>,
 }
 
@@ -97,6 +106,13 @@ struct ResourceRecords {
 /// dimensions. Increment measurements are discrete signed deltas; an unknown
 /// continuous stream start time is deliberately omitted rather than invented.
 pub fn otlp_requests(events: &[Event]) -> Result<Vec<OtlpRequest>, TransportError> {
+    otlp_requests_with_metric_delivery_ids(events.iter(), false)
+}
+
+pub(crate) fn otlp_requests_with_metric_delivery_ids<'a>(
+    events: impl ExactSizeIterator<Item = &'a Event>,
+    metric_delivery_ids: bool,
+) -> Result<Vec<OtlpRequest>, TransportError> {
     if events.len() > MAX_EVENTS {
         return Err(invalid("OTLP event count exceeds encoding budget"));
     }
@@ -135,13 +151,17 @@ pub fn otlp_requests(events: &[Event]) -> Result<Vec<OtlpRequest>, TransportErro
                 let point = json!({
                     "timeUnixNano":timestamp.to_string(),
                     "asDouble":amount,
-                    "attributes":[attribute("telemetry.category",json!({"stringValue":category_name(event.category)}))]
+                    "attributes":metric_attributes(event, metric_delivery_ids)
                 });
                 (
                     OtlpSignal::Metrics,
                     point,
-                    Some(format!("telemetry.{name}")),
+                    Some((format!("telemetry.{name}"), MetricKind::Sum)),
                 )
+            }
+            COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT => {
+                let (name, kind, point) = metric_window(event, metric_delivery_ids)?;
+                (OtlpSignal::Metrics, point, Some((name, kind)))
             }
             _ => (OtlpSignal::Logs, log(event, timestamp)?, None),
         };
@@ -157,7 +177,7 @@ pub fn otlp_requests(events: &[Event]) -> Result<Vec<OtlpRequest>, TransportErro
             OtlpSignal::Metrics => {
                 let name = metric_name.expect("metric name provided for metric record");
                 if !records.metrics.contains_key(&name) {
-                    charge(&mut build_budget, &name)?;
+                    charge(&mut build_budget, &name.0)?;
                 }
                 records.metrics.entry(name).or_default().push(record);
             }
@@ -180,12 +200,16 @@ pub fn otlp_requests(events: &[Event]) -> Result<Vec<OtlpRequest>, TransportErro
             let instruments: Vec<Value> = records
                 .metrics
                 .into_iter()
-                .map(|(name, points)| {
-                    json!({"name":name,"sum":{
+                .map(|((name, kind), points)| match kind {
+                    MetricKind::Sum => json!({"name":name,"sum":{
                         "aggregationTemporality":1,
                         "isMonotonic":false,
                         "dataPoints":points
-                    }})
+                    }}),
+                    MetricKind::Histogram => json!({"name":name,"unit":"ms","histogram":{
+                        "aggregationTemporality":1,
+                        "dataPoints":points
+                    }}),
                 })
                 .collect();
             metrics.push(json!({
@@ -220,8 +244,69 @@ pub fn otlp_requests(events: &[Event]) -> Result<Vec<OtlpRequest>, TransportErro
     Ok(requests)
 }
 
+fn metric_attributes(event: &Event, delivery_ids: bool) -> Vec<Value> {
+    let mut attributes = vec![attribute(
+        "telemetry.category",
+        json!({"stringValue":category_name(event.category)}),
+    )];
+    if delivery_ids {
+        attributes.push(attribute(
+            "telemetry.delivery_id",
+            json!({"stringValue":event.event_id}),
+        ));
+    }
+    attributes
+}
+
+fn metric_window(
+    event: &Event,
+    delivery_ids: bool,
+) -> Result<(String, MetricKind, Value), TransportError> {
+    let window =
+        WindowMetric::from_event(event).map_err(|_| invalid("invalid OTLP metric window"))?;
+    let start = (window.start_ms * NANOS_PER_MILLISECOND).to_string();
+    let end = (window.end_ms * NANOS_PER_MILLISECOND).to_string();
+    let mut attributes = metric_attributes(event, delivery_ids);
+    match window.buckets {
+        Some(buckets) => Ok((
+            format!("telemetry.span.{}", window.name),
+            MetricKind::Histogram,
+            json!({
+                "startTimeUnixNano":start,
+                "timeUnixNano":end,
+                "count":window.count.to_string(),
+                "sum":window.sum,
+                "explicitBounds":SPAN_HISTOGRAM_BOUNDS_MS,
+                "bucketCounts":buckets.map(|count| count.to_string()),
+                "attributes":attributes
+            }),
+        )),
+        None => {
+            attributes.push(attribute(
+                "telemetry.sample_count",
+                json!({"intValue":window.count.to_string()}),
+            ));
+            Ok((
+                format!("telemetry.{}", window.name),
+                MetricKind::Sum,
+                json!({
+                    "startTimeUnixNano":start,
+                    "timeUnixNano":end,
+                    "asDouble":window.sum,
+                    "attributes":attributes
+                }),
+            ))
+        }
+    }
+}
+
 fn log(event: &Event, timestamp: u64) -> Result<Value, TransportError> {
-    let is_error = event.event_name == "error";
+    let (severity_number, severity_text) = if event.event_name == "error" {
+        diagnostic_otlp_severity(&event.properties)
+            .map_err(|_| invalid("invalid structured diagnostic severity"))?
+    } else {
+        (9, "INFO")
+    };
     let mut attributes = common_attributes(event);
     for (key, value) in &event.properties {
         attributes.push(attribute(
@@ -231,8 +316,8 @@ fn log(event: &Event, timestamp: u64) -> Result<Value, TransportError> {
     }
     Ok(json!({
         "timeUnixNano":timestamp.to_string(),
-        "severityNumber":if is_error {17} else {9},
-        "severityText":if is_error {"ERROR"} else {"INFO"},
+        "severityNumber":severity_number,
+        "severityText":severity_text,
         "body":{"stringValue":event.event_name},
         "attributes":attributes
     }))
@@ -447,6 +532,174 @@ mod tests {
     }
 
     #[test]
+    fn three_signal_wire_payload_matches_v1_fixture() {
+        let mut events = [
+            event(
+                "error",
+                Category::Diagnostics,
+                json!({"code":"import.failed","message":"[redacted]"}),
+            ),
+            event(
+                "metric.increment",
+                Category::UsageAggregate,
+                json!({"name":"documents.imported","amount":-1.5}),
+            ),
+            event(
+                "span",
+                Category::Performance,
+                json!({"name":"document.ocr","duration_ms":0.125}),
+            ),
+        ];
+        for (event, id) in events.iter_mut().zip([
+            "00112233-4455-4677-8899-aabbccddee01",
+            "00112233-4455-4677-8899-aabbccddee02",
+            "00112233-4455-4677-8899-aabbccddee03",
+        ]) {
+            event.event_id = id.into();
+        }
+
+        let requests = otlp_requests(&events).unwrap();
+        assert_eq!(requests.len(), 3);
+        let wire_payloads: BTreeMap<_, _> = requests
+            .into_iter()
+            .map(|request| (request.path, request.body))
+            .collect();
+        let expected: BTreeMap<String, Value> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/otlp-sdk-v1.json")).unwrap();
+        assert_eq!(wire_payloads, expected);
+    }
+
+    #[test]
+    fn encodes_a_typed_error_context_as_two_scalar_attributes() {
+        let report = event(
+            "error",
+            Category::Diagnostics,
+            json!({
+                "code": "import.failed",
+                "component": "documents",
+                "operation": "import",
+                "severity": "critical",
+                "recoverability": "recoverable",
+                "context_key": "media",
+                "context_value": "pdf",
+            }),
+        );
+        let requests = otlp_requests(std::slice::from_ref(&report)).unwrap();
+        let log = &requests[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+        let attributes = &log["attributes"];
+        assert_eq!(
+            attribute_value(attributes, "telemetry.property.context_key")["stringValue"],
+            "media"
+        );
+        assert_eq!(
+            attribute_value(attributes, "telemetry.property.context_value")["stringValue"],
+            "pdf"
+        );
+        #[cfg(feature = "protobuf")]
+        {
+            use opentelemetry_proto::tonic::{
+                collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
+            };
+            use prost::Message;
+
+            let body = crate::otlp_protobuf::encode(&requests[0], 8_192).unwrap();
+            let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+            for (key, value) in [
+                ("telemetry.property.context_key", "media"),
+                ("telemetry.property.context_value", "pdf"),
+            ] {
+                let attribute = log.attributes.iter().find(|item| item.key == key).unwrap();
+                assert_eq!(
+                    attribute.value.as_ref().unwrap().value,
+                    Some(any_value::Value::StringValue(value.to_owned()))
+                );
+            }
+        }
+
+        let mut incomplete = report;
+        incomplete.properties.remove("context_value");
+        assert!(otlp_requests(&[incomplete]).is_err());
+    }
+
+    #[test]
+    fn lower_typed_diagnostics_emit_info_and_warn_with_no_local_severities() {
+        let diagnostic = |severity| {
+            event(
+                "error",
+                Category::Diagnostics,
+                json!({
+                    "code": "import.status",
+                    "component": "documents",
+                    "operation": "import",
+                    "severity": severity,
+                    "recoverability": "recoverable",
+                }),
+            )
+        };
+        let reports = otlp_requests(&[diagnostic("info"), diagnostic("warn")]).unwrap();
+        let logs = &reports[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+        assert_eq!(logs[0]["severityNumber"], 9);
+        assert_eq!(logs[0]["severityText"], "INFO");
+        assert_eq!(logs[1]["severityNumber"], 13);
+        assert_eq!(logs[1]["severityText"], "WARN");
+        assert_eq!(logs[0]["body"]["stringValue"], "error");
+
+        for severity in ["trace", "debug"] {
+            assert!(otlp_requests(&[diagnostic(severity)]).is_err());
+        }
+        let mut grouped = diagnostic("warn");
+        grouped
+            .properties
+            .insert("grouping_key".to_owned(), json!("temporary-io"));
+        assert!(otlp_requests(&[grouped]).is_err());
+    }
+
+    #[test]
+    fn structured_error_severity_maps_to_otlp_and_requires_all_fields() {
+        let properties = json!({
+            "code": "import.failed",
+            "component": "documents",
+            "operation": "import",
+            "severity": "error",
+            "recoverability": "unknown"
+        });
+        let mut report = event("error", Category::Diagnostics, properties);
+        for (severity, expected_number, expected_text) in [
+            ("error", 17, "ERROR"),
+            ("critical", 21, "CRITICAL"),
+            ("fatal", 24, "FATAL"),
+        ] {
+            report.properties.insert("severity".into(), json!(severity));
+            let requests = otlp_requests(std::slice::from_ref(&report)).unwrap();
+            let log = &requests[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+            assert_eq!(log["body"], json!({ "stringValue": "error" }));
+            assert_eq!(log["severityNumber"], expected_number);
+            assert_eq!(log["severityText"], expected_text);
+            assert_eq!(
+                attribute_value(&log["attributes"], "telemetry.property.severity"),
+                &json!({ "stringValue": severity })
+            );
+        }
+
+        let mut mixed = report.clone();
+        mixed
+            .properties
+            .insert("message".into(), json!("[redacted]"));
+        assert!(otlp_requests(&[mixed]).is_err());
+        let mut low_severity = report.clone();
+        low_severity
+            .properties
+            .insert("severity".into(), json!("debug"));
+        assert!(otlp_requests(&[low_severity]).is_err());
+        let mut missing_marker = report.clone();
+        missing_marker.properties.remove("severity");
+        assert!(otlp_requests(&[missing_marker]).is_err());
+        report.properties.remove("operation");
+        assert!(otlp_requests(&[report]).is_err());
+    }
+
+    #[test]
     fn logs_preserve_scalar_types_and_only_redacted_errors() {
         let custom = event(
             "custom.action",
@@ -579,6 +832,75 @@ mod tests {
         }
         assert!(!serialized.contains("session_id"));
         assert!(!serialized.contains("workflow_id"));
+    }
+
+    #[test]
+    fn metric_windows_match_the_receiver_fixture_and_keep_exact_bucket_counts() {
+        let start = 1_700_000_040_000_u64;
+        let end = start + telemetry_schema::METRIC_WINDOW_MS;
+        let mut counter = event(
+            COUNTER_WINDOW_EVENT,
+            Category::UsageAggregate,
+            json!({"name":"documents.imported","start_ms":start,"end_ms":end,"count":2,"sum":-1.5}),
+        );
+        counter.occurred_at = end;
+        let mut span = event(
+            SPAN_WINDOW_EVENT,
+            Category::Performance,
+            json!({
+                "name":"document.ocr","start_ms":start,"end_ms":end,"count":2,"sum":5.125,
+                "bucket_0":1,"bucket_1":1,"bucket_2":0,"bucket_3":0,"bucket_4":0,
+                "bucket_5":0,"bucket_6":0,"bucket_7":0,"bucket_8":0
+            }),
+        );
+        span.occurred_at = end;
+        let requests = otlp_requests(&[counter, span.clone()]).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].signal, OtlpSignal::Metrics);
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../schemas/fixtures/otlp-window-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(requests[0].body, fixture);
+
+        span.properties.insert("bucket_8".to_owned(), json!(1));
+        assert!(otlp_requests(&[span]).is_err());
+    }
+
+    #[test]
+    fn metric_delivery_ids_are_stable_across_reencoded_batches() {
+        let first = event(
+            "metric.increment",
+            Category::UsageAggregate,
+            json!({"name":"documents.imported","amount":3}),
+        );
+        let second = event(
+            "metric.increment",
+            Category::UsageAggregate,
+            json!({"name":"documents.imported","amount":-1.5}),
+        );
+        let reencode = std::slice::from_ref(&second);
+        let batch =
+            otlp_requests_with_metric_delivery_ids([first, second.clone()].iter(), true).unwrap();
+        let retry = otlp_requests_with_metric_delivery_ids(reencode.iter(), true).unwrap();
+        let default = otlp_requests(reencode).unwrap();
+        let points = |request: &OtlpRequest| {
+            request.body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"]["dataPoints"]
+                .clone()
+        };
+        let retry_point = &points(&retry[0])[0];
+        assert_eq!(&points(&batch[0])[1], retry_point);
+        assert_eq!(
+            attribute_value(&retry_point["attributes"], "telemetry.delivery_id")["stringValue"],
+            second.event_id
+        );
+        assert_eq!(
+            points(&default[0])[0]["attributes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
