@@ -15,6 +15,34 @@ Authorization header. Keep admin routes on a restricted HTTPS listener
 where possible. Retain the source offer response headers.
 Remote administration tools can use the opt-in [admin REST API](admin-api.md).
 
+## Separate listener ports
+
+Set either secondary bind variable to enable separate ports for ingestion,
+analysis, and administration. The other secondary address uses its default.
+All three addresses must use loopback and distinct, nonzero port numbers.
+
+| Environment variable | Default address in split mode | Routes |
+|---|---|---|
+| `TELEMETRY_BIND` | `127.0.0.1:4318` | OTLP input at `/v1/logs`, `/v1/metrics`, and `/v1/traces`, plus `/health/ready` |
+| `TELEMETRY_ANALYSIS_BIND` | `127.0.0.1:4319` | Analysis API at `/api/v1/*` and client settings at `/v1/config` |
+| `TELEMETRY_ADMIN_BIND` | `127.0.0.1:4320` | Enabled browser admin and REST routes under `/admin` |
+
+With both secondary variables unset, enabled routes share
+`TELEMETRY_BIND`. The dedicated admin socket opens when browser admin or
+the admin REST API is enabled. Each active listener provides the source
+offer at `/` and liveness at `/health/live`. The `telemetry-server healthcheck`
+command checks ingestion readiness at `TELEMETRY_BIND`.
+
+In split mode, route the SDK's HTTPS endpoint to ingestion and the analyst
+CLI's HTTPS endpoint to analysis. Use a separate, restricted HTTPS hostname
+for admin, since browser session cookies are scoped by hostname. If the
+endpoints share a hostname, clear the `Cookie` header before forwarding
+ingestion and analysis traffic. Forward Authorization to the appropriate
+upstream. The supplied public Nginx
+include forwards to port 4318 and returns 404 for admin paths. Configure
+separate TLS server blocks for the analysis and admin endpoints.
+[Public Nginx include](../../deployment/nginx/telemetrics.locations.conf)
+
 ## systemd
 
 The [unit](../../deployment/systemd/telemetry.service) uses the dedicated `telemetry` account,
@@ -67,8 +95,10 @@ Run with a persistent volume at `/var/lib/telemetry`, read-only mounts for
 configuration and the credential files, a read-only root filesystem, and
 memory/PID limits. The container runs as UID and GID 65532. The journal and
 archive directories must be writable and private to that account. The
-loopback-only listener is intended for a local TLS proxy and Linux host
+loopback-only listeners are intended for a local TLS proxy and Linux host
 networking, or a proxy in the same container network namespace.
+The supplied Compose service fixes ingestion at `127.0.0.1:4318` and
+passes the secondary bind variables from its environment file.
 
 ## Backup and restore
 

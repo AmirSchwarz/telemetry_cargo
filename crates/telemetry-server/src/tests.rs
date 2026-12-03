@@ -28,6 +28,26 @@ impl Drop for TestDirectory {
 }
 
 #[test]
+fn configuring_either_secondary_bind_separates_all_roles() {
+    let ingestion = loopback(4318);
+    let analysis = loopback(14319);
+    let admin = loopback(14320);
+    assert_eq!(secondary_addresses(ingestion, None, None).unwrap(), None);
+    assert_eq!(
+        secondary_addresses(ingestion, Some(analysis), None).unwrap(),
+        Some((analysis, loopback(4320)))
+    );
+    assert_eq!(
+        secondary_addresses(ingestion, None, Some(admin)).unwrap(),
+        Some((loopback(4319), admin))
+    );
+    assert!(secondary_addresses(ingestion, Some(loopback(0)), Some(admin)).is_err());
+    assert!(
+        secondary_addresses(ingestion, Some("[::1]:4318".parse().unwrap()), Some(admin)).is_err()
+    );
+}
+
+#[test]
 fn retention_overrides_only_the_configured_application() {
     let configuration: RetentionConfiguration = serde_json::from_value(json!({
         "app_days": 90,

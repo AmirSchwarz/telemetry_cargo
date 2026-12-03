@@ -66,7 +66,7 @@ pub(crate) fn routes(key: AdminApiKey, credentials: CredentialManager) -> Router
         .route("/admin/api/v1/apps/{app_id}/tokens/{id}", delete(revoke))
         .route("/admin/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(api.clone(), authorize))
+        .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
         .layer(middleware::map_response(no_store))
         .with_state(api)
 }

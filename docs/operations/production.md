@@ -90,6 +90,25 @@ curl --fail --silent --show-error "$source_url" | cmp "$release_dir/telemetry-so
 
 Confirm the readiness response contains `X-Telemetry-Source-Revision` matching the release and a `Link` header for the verified archive. Check `/admin` and `/admin/login` both return HTTP 404. Send one synthetic OTLP log, metric, and trace using [the example fixture](../../tests/fixtures/otlp-sdk-v1.json) with the test app's token. POST each JSON object to the corresponding path in the fixture. Verify HTTP 200 and zero rejected records in every OTLP response. Record an authorized download of the resulting archive through `telemetryctl sync` using the analysis token. Confirm the ingestion token cannot read the manifest.
 
+### Enable separate ports
+
+The pilot above uses one endpoint. To separate the endpoints, add these
+settings to `$TELEMETRY_ENV_FILE` before starting or recreating the Compose
+service.
+
+```dotenv
+TELEMETRY_ANALYSIS_BIND=127.0.0.1:4319
+TELEMETRY_ADMIN_BIND=127.0.0.1:4320
+```
+
+Compose forwards both settings from the environment file and fixes the
+ingestion address at `127.0.0.1:4318`. Keep the public Nginx include for SDK
+uploads. Point a separate analysis HTTPS endpoint at port 4319 and use
+that endpoint with `telemetryctl sync`. When browser admin or the admin
+REST API is enabled, point its restricted HTTPS hostname at port 4320.
+Repeat the ingestion and download checks through their respective endpoints.
+[Separate listener ports](deployment.md#separate-listener-ports)
+
 ## Back up and drill recovery
 
 On the deployment host, with real ingestion still disabled for the pilot, stop the test service to make a consistent volume copy. Use a private backup directory. Protect the credential files separately and keep the service configuration and checksum with the relevant release.
@@ -109,7 +128,9 @@ docker compose -f "$compose" start server
 
 Check the backup checksum and extract it into a new isolated volume. The backup includes the journal, its sidecars if present, and the archive. Keep the same in-container data path on restore.
 Use a private drill environment file with notification delivery disabled so
-the restored outbox cannot resend alerts.
+the restored outbox cannot resend alerts. The drill uses a single loopback
+address on port 14318 and removes secondary listener settings from its
+environment copy.
 
 ```sh
 recovery_volume="telemetrics_restore_$(date -u +%Y%m%dT%H%M%SZ)"
@@ -117,7 +138,10 @@ recovery_volume="telemetrics_restore_$(date -u +%Y%m%dT%H%M%SZ)"
   set -eu
   recovery_env="$(mktemp)"
   trap 'rm -f -- "$recovery_env"' EXIT
-  sed -E '/^[[:space:]]*(export[[:space:]]+)?TELEMETRY_NTFY_/d' "$TELEMETRY_ENV_FILE" > "$recovery_env"
+  sed -E \
+    -e '/^[[:space:]]*(export[[:space:]]+)?TELEMETRY_NTFY_/d' \
+    -e '/^[[:space:]]*(export[[:space:]]+)?TELEMETRY_(ANALYSIS|ADMIN)_BIND[[:space:]]*=/d' \
+    "$TELEMETRY_ENV_FILE" > "$recovery_env"
   sha256sum -c telemetry-state.tar.sha256
   docker volume create "$recovery_volume"
   docker run --rm -i --network none --user 0:0 --entrypoint sh \

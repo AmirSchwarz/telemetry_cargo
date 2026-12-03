@@ -56,11 +56,13 @@ revision and complete matching source as described in the
 offer and responses carry a `Link` header and
 `X-Telemetry-Source-Revision`. The service never fetches the configured URL.
 
-The default address is `127.0.0.1:4318`; set `TELEMETRY_BIND` to choose a
-different loopback address. `GET /health/live` reports the HTTP process
-status. `GET /health/ready` checks available journal capacity and can return
-503 during contention. Use HTTPS at a local reverse proxy if exposing a
-future release to clients over a network.
+Ingestion defaults to `127.0.0.1:4318`. Set `TELEMETRY_BIND` to choose a
+different loopback address. Set `TELEMETRY_ANALYSIS_BIND` or
+`TELEMETRY_ADMIN_BIND` to give analysis and administration their own ports.
+`GET /health/live` is available on each active listener. On the ingestion
+listener, `GET /health/ready` checks available journal capacity and can return
+503 during contention. Use HTTPS at a local reverse proxy for network
+access. [Separate listener ports](deployment.md#separate-listener-ports)
 
 For local end-to-end testing with the SDK, use a matching `app_id`,
 `endpoint: "http://127.0.0.1:4318"`, `allow_insecure_loopback: true`, and the

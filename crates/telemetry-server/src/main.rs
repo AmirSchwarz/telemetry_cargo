@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::{env, fs, io};
+use tokio::{net::TcpListener, task::JoinSet};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
@@ -54,17 +55,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn bind_address() -> Result<SocketAddr, Box<dyn std::error::Error>> {
-    let bind: SocketAddr = match env::var("TELEMETRY_BIND") {
-        Ok(bind) => bind.parse()?,
-        Err(env::VarError::NotPresent) => "127.0.0.1:4318".parse()?,
+    Ok(configured_bind("TELEMETRY_BIND")?.unwrap_or_else(|| loopback(4318)))
+}
+
+fn configured_bind(variable: &str) -> Result<Option<SocketAddr>, Box<dyn std::error::Error>> {
+    let bind = match env::var(variable) {
+        Ok(bind) => bind,
+        Err(env::VarError::NotPresent) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let bind: SocketAddr = bind.parse().map_err(|error| {
+        io::Error::other(format!("{variable}: invalid socket address ({error})"))
+    })?;
     if !bind.ip().is_loopback() {
-        return Err(
-            io::Error::other("bind must be loopback; terminate TLS at a local proxy").into(),
-        );
+        return Err(io::Error::other(format!(
+            "{variable} must be loopback; terminate TLS at a local proxy"
+        ))
+        .into());
     }
-    Ok(bind)
+    Ok(Some(bind))
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn secondary_addresses(
+    ingestion: SocketAddr,
+    analysis: Option<SocketAddr>,
+    admin: Option<SocketAddr>,
+) -> io::Result<Option<(SocketAddr, SocketAddr)>> {
+    if analysis.is_none() && admin.is_none() {
+        return Ok(None);
+    }
+    let analysis = analysis.unwrap_or_else(|| loopback(4319));
+    let admin = admin.unwrap_or_else(|| loopback(4320));
+    let mut ports = [ingestion.port(), analysis.port(), admin.port()];
+    ports.sort_unstable();
+    if ports[0] == 0 || ports[0] == ports[1] || ports[1] == ports[2] {
+        return Err(io::Error::other(
+            "TELEMETRY_BIND, TELEMETRY_ANALYSIS_BIND and TELEMETRY_ADMIN_BIND must use distinct nonzero ports in split mode",
+        ));
+    }
+    Ok(Some((analysis, admin)))
+}
+
+async fn bind_listener(variable: &str, address: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .map_err(|error| io::Error::new(error.kind(), format!("{variable}: {address}: {error}")))
 }
 
 fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
@@ -200,6 +239,12 @@ fn archive_retention(
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let ingestion_address = bind_address()?;
+    let secondary_addresses = secondary_addresses(
+        ingestion_address,
+        configured_bind("TELEMETRY_ANALYSIS_BIND")?,
+        configured_bind("TELEMETRY_ADMIN_BIND")?,
+    )?;
     let api_key = env::var_os("TELEMETRY_ADMIN_API_HASH_FILE")
         .map(|_| {
             let hash = read_config_file("TELEMETRY_ADMIN_API_HASH_FILE", 128)?;
@@ -342,8 +387,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         Ok(_) => return Err("operational alert app is not configured".into()),
         Err(error) => return Err(error.into()),
     };
-    let bind = bind_address()?;
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let listener = bind_listener("TELEMETRY_BIND", ingestion_address).await?;
     let credentials = CredentialManager::open(&journal_path, app_ids.clone(), seeds)?;
     if api_key.is_some() {
         worker.set_live_app_defaults(
@@ -353,16 +397,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             global_fingerprint_age,
         );
     }
-    let read_api = Some(
-        read_api::ReadApi::new(
-            credentials.clone(),
-            Journal::open(&journal_path, limits)?,
-            archive_path,
-            journal_path.clone(),
-            retention_enabled || compaction_enabled,
-        )
-        .with_remote_settings(remote_settings),
-    );
+    let read_api = read_api::ReadApi::new(
+        credentials.clone(),
+        Journal::open(&journal_path, limits)?,
+        archive_path,
+        journal_path.clone(),
+        retention_enabled || compaction_enabled,
+    )
+    .with_remote_settings(remote_settings);
     let mut admin =
         if env::var_os("TELEMETRY_ENABLE_ADMIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
             let totp = env::var_os("TELEMETRY_ADMIN_TOTP_FILE")
@@ -393,6 +435,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .merge(admin_api::routes(key, credentials.clone())),
         );
     }
+    let secondary_listeners = if let Some((analysis, admin_address)) = secondary_addresses {
+        let analysis = bind_listener("TELEMETRY_ANALYSIS_BIND", analysis).await?;
+        let admin_listener = if admin.is_some() {
+            Some(bind_listener("TELEMETRY_ADMIN_BIND", admin_address).await?)
+        } else {
+            None
+        };
+        Some((analysis, admin_listener))
+    } else {
+        None
+    };
     let quiet = match env::var("TELEMETRY_NTFY_QUIET_UTC") {
         Ok(value) => Some(
             outbox::QuietHours::parse(&value)
@@ -425,25 +478,44 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .map(|transport| tokio::spawn(outbox::run(journal_path, transport, quiet, cooldown)));
     let processing_ready = Arc::new(AtomicBool::new(true));
     let background = tokio::spawn(worker.run(processing_ready.clone()));
-    let service = app(
-        Ingest::new(
-            ingestion,
-            credentials,
-            journal,
-            processing_ready,
-            storage_open,
-        )
-        .with_failed_requests(failed_requests),
-        source,
-        read_api,
-        admin,
-    );
-    let result = axum::serve(listener, service).await;
+    let ingest = Ingest::new(
+        ingestion,
+        credentials,
+        journal,
+        processing_ready,
+        storage_open,
+    )
+    .with_failed_requests(failed_requests);
+    let mut endpoints = Vec::new();
+    if let Some((analysis_listener, admin_listener)) = secondary_listeners {
+        endpoints.push((
+            listener,
+            with_source(ingest::routes(ingest), source.clone()),
+        ));
+        endpoints.push((
+            analysis_listener,
+            with_source(read_api::routes(read_api), source.clone()),
+        ));
+        if let Some((admin_listener, routes)) = admin_listener.zip(admin) {
+            endpoints.push((admin_listener, with_source(routes, source)));
+        }
+    } else {
+        endpoints.push((listener, app(ingest, source, Some(read_api), admin)));
+    }
+    let mut listeners = JoinSet::new();
+    for (listener, router) in endpoints {
+        listeners.spawn(async move { axum::serve(listener, router).await });
+    }
+    let result = listeners
+        .join_next()
+        .await
+        .expect("ingestion listener exists");
+    listeners.shutdown().await;
     background.abort();
     if let Some(notifications) = notifications {
         notifications.abort();
     }
-    result?;
+    result??;
     Ok(())
 }
 
@@ -495,7 +567,6 @@ fn app(
     read_api: Option<read_api::ReadApi>,
     admin: Option<Router>,
 ) -> Router {
-    let landing = offer.clone();
     let mut router = ingest::routes(ingest);
     if let Some(api) = read_api {
         router = router.merge(read_api::routes(api));
@@ -503,6 +574,11 @@ fn app(
     if let Some(admin) = admin {
         router = router.merge(admin);
     }
+    with_source(router, offer)
+}
+
+fn with_source(router: Router, offer: SourceOffer) -> Router {
+    let landing = offer.clone();
     router
         .route("/", get(move || async move { landing.page() }))
         .route("/health/live", get(|| async { "live" }))

@@ -213,3 +213,12 @@ verified role separation and one-time key responses, and checked that
 managed apps still accepted uploads after restart with the admin API
 disabled. The workspace suite also verifies inherited worker policies and
 transactional rollback if the first upload key cannot be saved.
+
+## Separate listener ports
+
+`python3 tests/separate_ports_conformance.py --server target/debug/telemetry-server`
+passed against three loopback listeners. It verified OTLP upload, analysis
+settings and checksummed Parquet download, and both admin interfaces.
+Requests sent to the wrong port returned HTTP 404. The test also covered
+credential checks on the correct listeners, duplicate and occupied ports,
+rejection of non-loopback binds, and the disabled admin socket.

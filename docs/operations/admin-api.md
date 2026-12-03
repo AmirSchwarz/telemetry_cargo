@@ -24,8 +24,11 @@ admin interface has its own enable flag and login. Upload and analyst
 credentials have their own scopes.
 
 Keep the public proxy's `/admin/` block in place. Route the API through a
-restricted HTTPS listener that forwards the Authorization header. Disable
-caching and request and response body logging for the control endpoint.
+restricted HTTPS hostname that forwards the Authorization header. In
+split mode, point this proxy to the dedicated admin listener, which
+defaults to `127.0.0.1:4320`. Use the admin hostname for browser admin
+as well. Disable caching and request and response body logging for the
+control endpoint. [Separate listener ports](deployment.md#separate-listener-ports)
 Replacing the hash file and restarting the server rotates the admin API key.
 Removing the setting disables the admin API. When importing the OpenAPI
 document into a tool that needs an absolute server URL, set its server URL
