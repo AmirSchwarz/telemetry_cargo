@@ -7,6 +7,7 @@ pub const MAX_ARCHIVE_ENTRIES: u32 = 100_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiskUsage {
+    /// Archive bytes are included when the caller requests a quota scan.
     pub stored_bytes: u64,
     pub journal_free_bytes: u64,
     pub archive_free_bytes: u64,
@@ -30,14 +31,15 @@ impl DiskUsage {
     }
 }
 
-/// Measure the live database, SQLite sidecars and a dedicated flat archive.
+/// Measure free space and the SQLite files. An archive entry limit enables
+/// the full scan required to enforce a byte quota on the archive directory.
 /// The caller must handle measurement errors as unknown quota pressure.
 pub fn measure(
     journal_path: &Path,
     archive_directory: &Path,
-    max_archive_entries: u32,
+    max_archive_entries: Option<u32>,
 ) -> io::Result<DiskUsage> {
-    if !(1..=MAX_ARCHIVE_ENTRIES).contains(&max_archive_entries) {
+    if max_archive_entries.is_some_and(|limit| !(1..=MAX_ARCHIVE_ENTRIES).contains(&limit)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "archive scan limit is out of range",
@@ -58,7 +60,7 @@ mod platform {
     pub(super) fn measure(
         journal_path: &Path,
         archive_directory: &Path,
-        max_archive_entries: u32,
+        max_archive_entries: Option<u32>,
     ) -> io::Result<DiskUsage> {
         let journal_name = journal_path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "journal path must name a file")
@@ -75,11 +77,6 @@ mod platform {
         let mut shm = journal_name.to_os_string();
         shm.push("-shm");
         let journal_names = [journal_name, wal.as_os_str(), shm.as_os_str()];
-
-        let journal_stat = fs::fstat(&journal)?;
-        let archive_stat = fs::fstat(&archive)?;
-        let same_directory = journal_stat.st_dev == archive_stat.st_dev
-            && journal_stat.st_ino == archive_stat.st_ino;
 
         let mut stored_bytes = 0u64;
         for (index, name) in journal_names.into_iter().enumerate() {
@@ -98,32 +95,17 @@ mod platform {
             }
         }
 
-        let mut scanned = 0;
-        for entry in Dir::read_from(&archive)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            scanned += 1;
-            if scanned > max_archive_entries {
-                return Err(io::Error::other("archive scan limit exceeded"));
-            }
-            if same_directory
-                && journal_names
-                    .iter()
-                    .any(|journal_name| journal_name.as_bytes() == name.to_bytes())
-            {
-                continue;
-            }
-            let stat = match fs::statat(&archive, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                Err(Errno::NOENT) => continue,
-                Err(error) => return Err(error.into()),
+        if let Some(limit) = max_archive_entries {
+            let journal_stat = fs::fstat(&journal)?;
+            let archive_stat = fs::fstat(&archive)?;
+            let same_directory = journal_stat.st_dev == archive_stat.st_dev
+                && journal_stat.st_ino == archive_stat.st_ino;
+            let excluded = if same_directory {
+                &journal_names[..]
+            } else {
+                &[]
             };
-            if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-                stored_bytes = stored_bytes.saturating_add(accounted_bytes(stat));
-            }
+            stored_bytes = stored_bytes.saturating_add(archive_bytes(&archive, limit, excluded)?);
         }
 
         Ok(DiskUsage {
@@ -131,6 +113,41 @@ mod platform {
             journal_free_bytes: available_bytes(&journal)?,
             archive_free_bytes: available_bytes(&archive)?,
         })
+    }
+
+    fn archive_bytes(
+        archive: &OwnedFd,
+        limit: u32,
+        excluded: &[&std::ffi::OsStr],
+    ) -> io::Result<u64> {
+        let mut scanned = 0;
+        let mut bytes = 0u64;
+        for entry in Dir::read_from(archive)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            scanned += 1;
+            if scanned > limit {
+                return Err(io::Error::other("archive scan limit exceeded"));
+            }
+            if excluded
+                .iter()
+                .any(|entry| entry.as_bytes() == name.to_bytes())
+            {
+                continue;
+            }
+            let stat = match fs::statat(archive, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+                bytes = bytes.saturating_add(accounted_bytes(stat));
+            }
+        }
+        Ok(bytes)
     }
 
     fn open_directory(path: &Path) -> io::Result<OwnedFd> {
@@ -164,7 +181,7 @@ mod platform {
     pub(super) fn measure(
         _journal_path: &Path,
         _archive_directory: &Path,
-        _max_archive_entries: u32,
+        _max_archive_entries: Option<u32>,
     ) -> io::Result<DiskUsage> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -239,26 +256,31 @@ mod tests {
         .unwrap();
 
         let journal = storage.0.join("journal.sqlite");
-        let usage = measure(&journal, &storage.0.join("archive"), 4).unwrap();
+        let usage = measure(&journal, &storage.0.join("archive"), Some(4)).unwrap();
         assert_eq!(usage.stored_bytes, wanted);
         assert!(usage.journal_free_bytes > 0);
         assert!(usage.archive_free_bytes > 0);
-        assert!(measure(&journal, &storage.0.join("aliased-directory"), 4).is_err());
+        assert!(measure(&journal, &storage.0.join("aliased-directory"), Some(4)).is_err());
+        assert!(measure(&journal, &storage.0.join("aliased-directory"), None).is_err());
     }
 
     #[test]
     fn scan_limit_is_fail_closed_and_shared_root_counts_files_once() {
         let storage = TestDirectory::create();
-        let wanted = storage.file("journal.sqlite", 32)
-            + storage.file("journal.sqlite-wal", 4369)
-            + storage.file("archive-1.parquet", 13);
+        let journal_bytes =
+            storage.file("journal.sqlite", 32) + storage.file("journal.sqlite-wal", 4369);
+        let wanted = journal_bytes + storage.file("archive-1.parquet", 13);
         let journal = storage.0.join("journal.sqlite");
-        assert!(measure(&journal, &storage.0, 0).is_err());
-        assert!(measure(&journal, &storage.0, MAX_ARCHIVE_ENTRIES + 1).is_err());
-        assert!(measure(&journal, &storage.0, 2).is_err());
+        assert!(measure(&journal, &storage.0, Some(0)).is_err());
+        assert!(measure(&journal, &storage.0, Some(MAX_ARCHIVE_ENTRIES + 1)).is_err());
+        assert!(measure(&journal, &storage.0, Some(2)).is_err());
         assert_eq!(
-            measure(&journal, &storage.0, 3).unwrap().stored_bytes,
+            measure(&journal, &storage.0, Some(3)).unwrap().stored_bytes,
             wanted
+        );
+        assert_eq!(
+            measure(&journal, &storage.0, None).unwrap().stored_bytes,
+            journal_bytes
         );
     }
 
@@ -272,7 +294,7 @@ mod tests {
             storage.0.join("journal.sqlite-wal"),
         )
         .unwrap();
-        let error = measure(&storage.0.join("journal.sqlite"), &storage.0, 3).unwrap_err();
+        let error = measure(&storage.0.join("journal.sqlite"), &storage.0, Some(3)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 

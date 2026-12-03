@@ -123,7 +123,18 @@ async fn check_sdk_ingestion() {
         archive.clone(),
         path.clone(),
         false,
-    );
+    )
+    .with_remote_settings(std::collections::BTreeMap::from([(
+        "example.app".into(),
+        telemetry_schema::RemoteSettings {
+            schema_version: 1,
+            app_id: "example.app".into(),
+            revision: 1,
+            expires_at_unix_ms: worker::unix_millis().unwrap() as u64 + 60_000,
+            upload_interval_ms: 120_000,
+            batch_size: 128,
+        },
+    )]));
     let source = SourceOffer::new("https://example.test/complete-source", REVISION).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -148,18 +159,7 @@ async fn check_sdk_ingestion() {
             journal,
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
-        )
-        .with_remote_settings(std::collections::BTreeMap::from([(
-            "example.app".into(),
-            telemetry_schema::RemoteSettings {
-                schema_version: 1,
-                app_id: "example.app".into(),
-                revision: 1,
-                expires_at_unix_ms: worker::unix_millis().unwrap() as u64 + 60_000,
-                upload_interval_ms: 120_000,
-                batch_size: 128,
-            },
-        )])),
+        ),
         source,
         Some(read_api),
         None,
@@ -175,7 +175,7 @@ async fn check_sdk_ingestion() {
 
     let policy = client
         .get(format!("{base}/v1/config?app=another.app"))
-        .bearer_auth(&token)
+        .bearer_auth(&read_token)
         .send()
         .await
         .unwrap()
@@ -188,18 +188,37 @@ async fn check_sdk_ingestion() {
     assert_eq!(policy.batch_size, 128);
     let no_policy = client
         .get(format!("{base}/v1/config"))
-        .bearer_auth(&other_token)
+        .bearer_auth(&other_read)
         .send()
         .await
         .unwrap();
     assert_eq!(no_policy.status(), StatusCode::NOT_FOUND);
-    let wrong_role = client
-        .get(format!("{base}/v1/config"))
-        .bearer_auth(&read_token)
+    for route in [
+        "/v1/config",
+        "/api/v1/apps",
+        "/api/v1/schemas",
+        "/api/v1/errors?app=example.app",
+        "/api/v1/errors/0000000000000000000000000000000000000000000000000000000000000000/dimensions?app=example.app",
+        "/api/v1/alerts?app=example.app",
+        "/api/v1/partitions?app=example.app",
+        "/api/v1/sync/manifest?app=example.app",
+        "/api/v1/files/1?app=example.app",
+    ] {
+        let response = client
+            .get(format!("{base}{route}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
+    }
+    let response = client
+        .post(format!("{base}/api/v1/sync/lease?app=example.app"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_role.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let unauthorized = client
         .post(format!("{base}/v1/logs"))
@@ -747,7 +766,7 @@ fn enabled_compaction_replaces_a_drained_partition_and_preserves_a_read_lease() 
         .unwrap();
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].row_count, 2);
-    let deadline = now + 5 * 60 * 1000 + 500;
+    let deadline = worker::unix_millis().unwrap() + 5 * 60 * 1000;
     assert_eq!(
         observer
             .cleanup_retired_archives(&archive, deadline, 10)

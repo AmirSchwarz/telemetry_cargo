@@ -9,7 +9,7 @@ pub fn load(
     if env::var_os("TELEMETRY_REMOTE_SETTINGS_FILE").is_none() {
         return Ok(BTreeMap::new());
     }
-    let body = read_config_file("TELEMETRY_REMOTE_SETTINGS_FILE", 128 * 1024)?;
+    let body = read_config_file("TELEMETRY_REMOTE_SETTINGS_FILE", 512 * 1024)?;
     let records: Vec<RemoteSettings> = serde_json::from_str(&body)?;
     let mut settings = BTreeMap::new();
     for record in records {

@@ -44,6 +44,20 @@ fn record<'a>(payload: &'a str, delivery_key: Option<&'a [u8]>) -> Record<'a> {
     }
 }
 
+fn batch<'a>(
+    app_id: &'a str,
+    signal: Signal,
+    received_at_unix_ms: i64,
+    records: &'a [Record<'a>],
+) -> AppendBatch<'a> {
+    AppendBatch {
+        app_id,
+        signal,
+        received_at_unix_ms,
+        records,
+    }
+}
+
 #[test]
 fn ack_survives_reopen_with_wal_and_durable_dedup() {
     let database = TestDatabase::new();
@@ -188,11 +202,164 @@ fn pressure_rolls_back_rows_and_keys_and_duplicates_can_ack_at_capacity() {
 }
 
 #[test]
+fn group_commits_independent_requests_in_order_and_rolls_back_only_capacity_failures() {
+    let database = TestDatabase::new();
+    let limits = JournalLimits {
+        max_rows: 3,
+        max_bytes: 12,
+    };
+    let mut journal = Journal::open(database.path(), limits).unwrap();
+    let original = [record("{}", Some(b"k"))];
+    let oversized = [record("{}", Some(b"r")), record(r#"{"large":true}"#, None)];
+    let duplicate = [record(r#"{"updated":true}"#, Some(b"k"))];
+    let outcomes = journal
+        .append_group(&[
+            batch("a", Signal::Logs, 10, &original),
+            batch("a", Signal::Logs, 20, &oversized),
+            batch("b", Signal::Logs, 30, &original),
+            batch("a", Signal::Metrics, 40, &original),
+            batch("a", Signal::Logs, 50, &duplicate),
+        ])
+        .unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            Some(AppendOutcome {
+                inserted: 1,
+                duplicates: 0
+            }),
+            None,
+            Some(AppendOutcome {
+                inserted: 1,
+                duplicates: 0
+            }),
+            Some(AppendOutcome {
+                inserted: 1,
+                duplicates: 0
+            }),
+            Some(AppendOutcome {
+                inserted: 0,
+                duplicates: 1
+            }),
+        ]
+    );
+    drop(journal);
+
+    let mut reopened = Journal::open(database.path(), limits).unwrap();
+    assert_eq!(read_usage(&reopened.connection).unwrap(), (3, 12));
+    let mut statement = reopened.connection.prepare(
+        "SELECT app_id, signal, received_at_unix_ms, payload FROM ingestion_journal ORDER BY sequence",
+    ).unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("a".into(), "logs".into(), 10, "{}".into()),
+            ("b".into(), "logs".into(), 30, "{}".into()),
+            ("a".into(), "metrics".into(), 40, "{}".into()),
+        ]
+    );
+    drop(statement);
+
+    let new_key = [record("{}", Some(b"r"))];
+    let outcomes = reopened
+        .append_group(&[
+            batch("a", Signal::Logs, 60, &new_key),
+            batch("a", Signal::Logs, 70, &original),
+        ])
+        .unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            None,
+            Some(AppendOutcome {
+                inserted: 0,
+                duplicates: 1
+            })
+        ]
+    );
+}
+
+#[test]
+fn group_database_error_rolls_back_earlier_requests() {
+    let database = TestDatabase::new();
+    let mut journal = Journal::open(database.path(), LIMITS).unwrap();
+    journal
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER reject_test_payload BEFORE INSERT ON ingestion_journal
+         WHEN NEW.received_at_unix_ms = 20
+         BEGIN SELECT RAISE(ABORT, 'test database error'); END;",
+        )
+        .unwrap();
+    let first = [record("{}", Some(b"first"))];
+    let second = [record("{}", Some(b"second")), record("{}", None)];
+    assert!(matches!(
+        journal.append_group(&[
+            batch("a", Signal::Logs, 10, &first),
+            batch("b", Signal::Metrics, 20, &second),
+        ]),
+        Err(JournalError::Sqlite(_))
+    ));
+    drop(journal);
+
+    let mut reopened = Journal::open(database.path(), LIMITS).unwrap();
+    assert_eq!(read_usage(&reopened.connection).unwrap(), (0, 0));
+    let outcome = reopened
+        .append_group(&[batch("a", Signal::Logs, 30, &first)])
+        .unwrap();
+    assert_eq!(
+        outcome,
+        [Some(AppendOutcome {
+            inserted: 1,
+            duplicates: 0
+        })]
+    );
+}
+
+#[test]
 fn in_memory_journal_is_refused() {
     assert!(matches!(
         Journal::open(":memory:", LIMITS),
         Err(JournalError::WalUnavailable)
     ));
+}
+
+#[test]
+fn sealing_starts_before_either_logical_budget_is_exhausted() {
+    for limits in [
+        JournalLimits {
+            max_rows: 4,
+            ..LIMITS
+        },
+        JournalLimits {
+            max_bytes: 16,
+            ..LIMITS
+        },
+    ] {
+        let database = TestDatabase::new();
+        let mut journal = Journal::open(database.path(), limits).unwrap();
+        let unkeyed = record("{}", None);
+        journal
+            .append("aa", Signal::Logs, 10, &[unkeyed; 2])
+            .unwrap();
+        assert!(journal.has_seal_headroom().unwrap());
+
+        journal.append("aa", Signal::Logs, 20, &[unkeyed]).unwrap();
+        assert!(!journal.has_seal_headroom().unwrap());
+        assert!(journal.has_capacity().unwrap());
+    }
 }
 
 #[test]

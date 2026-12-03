@@ -6,7 +6,9 @@ mod partition;
 mod retirement;
 
 use super::Journal;
-use rusqlite::{params, Connection, OptionalExtension, Row, ToSql, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
+};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -356,8 +358,14 @@ impl Journal {
             return Ok(None);
         };
         let artifact = ensure_published(&self.connection, &directory, &intent)?;
-        catalog(&mut self.connection, &intent.selection, &artifact)?;
-        reclaim(&mut self.connection, &intent.selection)?;
+        // The file is durable before the catalog and journal are changed together.
+        // If this transaction fails, the saved intent can validate the same file.
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        catalog(&transaction, &intent.selection, &artifact)?;
+        reclaim_in_transaction(&transaction, &intent.selection)?;
+        transaction.commit()?;
         Ok(Some(intent.selection.archived_file(artifact)))
     }
 }
@@ -612,11 +620,10 @@ fn sync_directory(_directory: &Path) -> io::Result<()> {
 }
 
 fn catalog(
-    connection: &mut Connection,
+    transaction: &Transaction<'_>,
     selection: &Selection,
     artifact: &Artifact,
 ) -> Result<(), SealError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO ingestion_archive_files
          (id, last_sequence, app_id, signal, schema_version, row_count, byte_count,
@@ -652,7 +659,6 @@ fn catalog(
         "DELETE FROM ingestion_archive_intent WHERE singleton = 1",
         [],
     )?;
-    transaction.commit()?;
     Ok(())
 }
 
@@ -681,6 +687,15 @@ fn published_unreclaimed(
 
 fn reclaim(connection: &mut Connection, selection: &Selection) -> Result<(), SealError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    reclaim_in_transaction(&transaction, selection)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn reclaim_in_transaction(
+    transaction: &Transaction<'_>,
+    selection: &Selection,
+) -> Result<(), SealError> {
     let reclaimed = transaction.execute(
         "UPDATE ingestion_archive_files SET reclaimed = 1 WHERE id = ?1 AND reclaimed = 0",
         [selection.first],
@@ -706,7 +721,6 @@ fn reclaim(connection: &mut Connection, selection: &Selection) -> Result<(), Sea
          WHERE singleton = 1",
         params![selection.rows, selection.bytes],
     )?;
-    transaction.commit()?;
     Ok(())
 }
 

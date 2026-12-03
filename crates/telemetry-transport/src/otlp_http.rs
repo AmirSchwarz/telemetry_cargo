@@ -127,8 +127,9 @@ impl OtlpHttpTransport {
         self
     }
 
-    /// Fetch settings from the configured OTLP origin with its authorization.
-    /// This blocking call sends no telemetry. Call it from a host background thread.
+    /// Fetch settings from the configured OTLP origin. Telemetry Server
+    /// requires an analysis credential for this read. Keep that credential on
+    /// a trusted operator system. This blocking call sends no telemetry.
     pub fn fetch_remote_settings(
         &self,
         expected_app_id: &str,

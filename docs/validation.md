@@ -196,3 +196,10 @@ The local receipt at `target/multitenant-conformance-2da9f55-verified/receipt.js
 records the per-app results. The locked server suite with optional
 Protobuf passed 30 tests, and its separate synthetic HTTPS alert-delivery
 test passed.
+
+## Fleet access and load
+
+The [fleet capacity report](operations/fleet-capacity.md)
+records the 1,000-app upload isolation checks, journal recovery, and archive
+publication measurements. The earlier HTTPS rehearsal covers decoded
+downloads and export formats with independent native SDK sessions.

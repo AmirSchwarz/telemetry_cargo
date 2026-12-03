@@ -1,18 +1,21 @@
 use crate::{
-    auth::{generate_token, TokenHash},
+    apps::{MAX_APPS, MAX_TOKENS_PER_SCOPE},
+    auth::{generate_token, TokenDigest, TokenHash},
     worker::open_operational,
 };
 use axum::http::HeaderMap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use server_admin::Session;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_ACTIVE: usize = 256;
+// Account for both seeded roles and room for managed rotations across the fleet.
+const MAX_ACTIVE: usize = MAX_APPS * (MAX_TOKENS_PER_SCOPE * 2 + 2);
+const MAX_ACTIVE_PER_APP: usize = 256;
 const PAGE_SIZE: usize = 50;
 
 const SCHEMA: &str = "
@@ -105,7 +108,7 @@ pub struct CredentialManager {
 struct Store {
     database: PathBuf,
     app_ids: BTreeSet<String>,
-    live: RwLock<Vec<ActiveCredential>>,
+    live: RwLock<HashMap<TokenDigest, ActiveCredential>>,
     // A cached credential generation has one owner for this operational DB.
     _lock: File,
 }
@@ -113,7 +116,6 @@ struct Store {
 struct ActiveCredential {
     app_id: String,
     role: CredentialRole,
-    token: TokenHash,
 }
 
 pub struct CredentialPage {
@@ -166,7 +168,7 @@ impl CredentialManager {
         let app_ids: BTreeSet<_> = app_ids.into_iter().collect();
         if app_ids.len() != count
             || count == 0
-            || count > MAX_ACTIVE
+            || count > MAX_APPS
             || seeds.len() > MAX_ACTIVE
             || app_ids
                 .iter()
@@ -201,9 +203,12 @@ impl CredentialManager {
             .live
             .try_read()
             .map_err(|_| CredentialError::Busy)?;
+        let Some(digest) = TokenHash::presented_digest(headers) else {
+            return Ok(None);
+        };
         Ok(live
-            .iter()
-            .find(|entry| entry.role == role && entry.token.accepts(headers))
+            .get(&digest)
+            .filter(|entry| entry.role == role)
             .map(|entry| entry.app_id.clone()))
     }
 
@@ -294,6 +299,15 @@ impl CredentialManager {
         if !self.shared.app_ids.contains(app_id) {
             return Err(CredentialError::UnknownApp);
         }
+        let active: usize = transaction.query_row(
+            "SELECT count(*) FROM service_credentials
+             WHERE app_id = ?1 AND revoked = 0 AND (managed = 1 OR seed_present = 1)",
+            [app_id],
+            |row| row.get(0),
+        )?;
+        if active >= MAX_ACTIVE_PER_APP {
+            return Err(CredentialError::Capacity);
+        }
         let (plaintext, hex_digest) = generate_token().map_err(|_| CredentialError::Store)?;
         let token = TokenHash::parse(&hex_digest).ok_or(CredentialError::Store)?;
         transaction.execute(
@@ -336,9 +350,9 @@ fn reconcile(
          WHERE managed = 1 AND revoked = 0 LIMIT ?1",
     )?;
     let found = find_apps
-        .query_map([MAX_ACTIVE + 1], |row| row.get::<_, String>(0))?
+        .query_map([MAX_APPS + 1], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    if found.len() > MAX_ACTIVE {
+    if found.len() > MAX_APPS {
         return Err(CredentialError::Capacity);
     }
     for app_id in found {
@@ -386,7 +400,9 @@ fn reconcile(
     Ok(())
 }
 
-fn snapshot(connection: &Connection) -> Result<Vec<ActiveCredential>, CredentialError> {
+fn snapshot(
+    connection: &Connection,
+) -> Result<HashMap<TokenDigest, ActiveCredential>, CredentialError> {
     let mut statement = connection.prepare(
         "SELECT app_id, role, digest FROM service_credentials
          WHERE revoked = 0 AND (managed = 1 OR seed_present = 1)
@@ -394,13 +410,15 @@ fn snapshot(connection: &Connection) -> Result<Vec<ActiveCredential>, Credential
     )?;
     let rows = statement.query_map([MAX_ACTIVE + 1], |row| {
         let role = row.get::<_, String>(1)?;
-        Ok(ActiveCredential {
-            app_id: row.get(0)?,
-            role: CredentialRole::from_label(&role).ok_or(rusqlite::Error::InvalidQuery)?,
-            token: TokenHash::from_digest(row.get(2)?),
-        })
+        Ok((
+            row.get(2)?,
+            ActiveCredential {
+                app_id: row.get(0)?,
+                role: CredentialRole::from_label(&role).ok_or(rusqlite::Error::InvalidQuery)?,
+            },
+        ))
     })?;
-    let live: Vec<_> = rows.collect::<Result<_, _>>()?;
+    let live: HashMap<_, _> = rows.collect::<Result<_, _>>()?;
     if live.len() > MAX_ACTIVE {
         return Err(CredentialError::Capacity);
     }
@@ -555,6 +573,58 @@ mod tests {
             .authorize(CredentialRole::Analysis, &header_for(&managed.plaintext))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn authorizes_one_thousand_apps_without_conflating_credentials_or_roles() {
+        let database = TemporaryDatabase::new();
+        let app_ids: Vec<_> = (0..1_000).map(|index| format!("fleet.{index}")).collect();
+        let mut seeds = Vec::new();
+        let mut roles_and_tokens = Vec::new();
+        for app_id in &app_ids {
+            for role in [CredentialRole::Ingestion, CredentialRole::Analysis] {
+                let (token, digest) = generate_token().unwrap();
+                seeds.push(seed(app_id, role, &digest));
+                roles_and_tokens.push((app_id.clone(), role, token));
+            }
+        }
+        let manager = CredentialManager::open(&database.0, app_ids, seeds).unwrap();
+        assert_eq!(manager.app_ids().count(), 1_000);
+        for (app_id, role, token) in roles_and_tokens {
+            let other_role = match role {
+                CredentialRole::Ingestion => CredentialRole::Analysis,
+                CredentialRole::Analysis => CredentialRole::Ingestion,
+            };
+            let headers = header_for(&token);
+            assert_eq!(
+                manager.authorize(role, &headers).unwrap().as_deref(),
+                Some(app_id.as_str())
+            );
+            assert_eq!(manager.authorize(other_role, &headers).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn bounds_managed_issuance_without_rewriting_existing_credentials() {
+        let database = TemporaryDatabase::new();
+        let seeds = (0..MAX_ACTIVE_PER_APP)
+            .map(|index| seed("alpha", CredentialRole::Ingestion, &format!("{index:064x}")))
+            .collect();
+        let manager =
+            CredentialManager::open(&database.0, vec!["alpha".into(), "beta".into()], seeds)
+                .unwrap();
+        let issue = |app_id| {
+            manager.mutate(
+                |_| Ok(()),
+                |tx| manager.issue_in(tx, app_id, CredentialRole::Analysis),
+            )
+        };
+        assert!(matches!(issue("alpha"), Err(CredentialError::Capacity)));
+        assert!(issue("beta").is_ok());
+        assert_eq!(
+            manager.shared.live.read().unwrap().len(),
+            MAX_ACTIVE_PER_APP + 1
+        );
     }
 
     #[test]

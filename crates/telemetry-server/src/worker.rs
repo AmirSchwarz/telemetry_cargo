@@ -23,10 +23,13 @@ const CLEANUP_BATCH: u32 = 8;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const ARCHIVE_ROWS: u32 = 8_192;
 const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+const SEAL_ROWS_PER_APP: usize = 512;
+const MAX_SEAL_TARGET_ROWS: usize = 65_536;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETRY_HORIZON: Duration = Duration::from_secs(31 * 86_400);
 const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const SEAL_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const BACKLOG_DELAY: Duration = Duration::from_millis(5);
 
 pub struct ArchiveRetention {
     pub app_id: String,
@@ -41,6 +44,7 @@ pub struct Worker {
     operational: Connection,
     archive: PathBuf,
     pending: usize,
+    seal_target_rows: usize,
     last_seal: Instant,
     seal_through: Option<i64>,
     monitor: Option<DiskMonitor>,
@@ -75,6 +79,7 @@ impl Worker {
             operational: connection,
             archive,
             pending: 0,
+            seal_target_rows: ARCHIVE_ROWS as usize,
             last_seal: Instant::now(),
             seal_through: Some(startup_watermark),
             monitor: None,
@@ -114,6 +119,11 @@ impl Worker {
             reserve_available: true,
             can_compact: false,
         });
+    }
+
+    pub fn set_fleet_size(&mut self, applications: usize) {
+        self.seal_target_rows =
+            (applications * SEAL_ROWS_PER_APP).clamp(ARCHIVE_ROWS as usize, MAX_SEAL_TARGET_ROWS);
     }
 
     pub fn set_archive_retention(&mut self, policies: Vec<ArchiveRetention>) {
@@ -177,7 +187,7 @@ impl Worker {
             worker = returned;
             ready.store(result.is_ok(), Ordering::Relaxed);
             let delay = match result {
-                Ok(true) => Duration::from_millis(25),
+                Ok(true) => BACKLOG_DELAY,
                 Ok(false) => Duration::from_secs(1),
                 Err(error) => {
                     eprintln!("telemetry background step failed ({error:?}); retrying");
@@ -274,9 +284,9 @@ impl Worker {
             self.check_heartbeats()?;
         }
         if self.seal_through.is_none()
-            && (self.pending >= ARCHIVE_ROWS as usize
+            && (self.pending >= self.seal_target_rows
                 || self.last_seal.elapsed() >= SEAL_INTERVAL
-                || !self.journal.has_capacity()?)
+                || !self.journal.has_seal_headroom()?)
         {
             self.seal_through = Some(self.journal.seal_watermark(false)?);
             self.pending = 0;
@@ -541,7 +551,8 @@ impl DiskMonitor {
         {
             return Ok(0);
         }
-        let usage = match disk::measure(&self.journal, archive, disk::MAX_ARCHIVE_ENTRIES) {
+        let scan_limit = self.rule.quota_bytes.map(|_| disk::MAX_ARCHIVE_ENTRIES);
+        let usage = match disk::measure(&self.journal, archive, scan_limit) {
             Ok(usage) => usage,
             Err(_) => {
                 self.storage_open.store(false, Ordering::Relaxed);

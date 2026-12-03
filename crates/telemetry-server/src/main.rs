@@ -6,6 +6,7 @@ mod auth;
 mod credentials;
 mod disk;
 mod ingest;
+mod ingest_writer;
 mod notify;
 mod outbox;
 mod read_api;
@@ -233,6 +234,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         &journal_path,
         archive_path.clone(),
     )?;
+    worker.set_fleet_size(app_ids.len());
     worker.set_alert_policies(alert_policies);
     let storage_open = Arc::new(AtomicBool::new(true));
     let quota = optional_limit("TELEMETRY_DISK_QUOTA_BYTES")?;
@@ -243,7 +245,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         if env::var_os("TELEMETRY_ARCHIVE_RETENTION_FILE").is_some() {
             serde_json::from_str(&read_config_file(
                 "TELEMETRY_ARCHIVE_RETENTION_FILE",
-                16 * 1024,
+                2 * 1024 * 1024,
             )?)?
         } else {
             RetentionConfiguration::default()
@@ -313,13 +315,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let bind = bind_address()?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let credentials = CredentialManager::open(&journal_path, app_ids.clone(), seeds)?;
-    let read_api = Some(read_api::ReadApi::new(
-        credentials.clone(),
-        Journal::open(&journal_path, limits)?,
-        archive_path,
-        journal_path.clone(),
-        retention_enabled || compaction_enabled,
-    ));
+    let read_api = Some(
+        read_api::ReadApi::new(
+            credentials.clone(),
+            Journal::open(&journal_path, limits)?,
+            archive_path,
+            journal_path.clone(),
+            retention_enabled || compaction_enabled,
+        )
+        .with_remote_settings(remote_settings),
+    );
     let admin =
         if env::var_os("TELEMETRY_ENABLE_ADMIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
             let totp = env::var_os("TELEMETRY_ADMIN_TOTP_FILE")
@@ -383,7 +388,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             processing_ready,
             storage_open,
         )
-        .with_remote_settings(remote_settings)
         .with_failed_requests(failed_requests),
         source,
         read_api,

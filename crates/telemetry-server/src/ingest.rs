@@ -1,4 +1,5 @@
 use crate::credentials::{CredentialManager, CredentialRole};
+use crate::ingest_writer::Writer;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -6,20 +7,23 @@ use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
 use flate2::read::MultiGzDecoder;
 use serde_json::json;
-use server_otlp::{DecodeError, IdentifierPolicy, Signal, MAX_BODY_BYTES};
-use server_storage::{Journal, Record};
+use server_otlp::{DecodeError, Decoded, IdentifierPolicy, Signal, MAX_BODY_BYTES};
+use server_storage::Journal;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REQUESTS_PER_INTERVAL: u32 = 20;
-const MAX_IN_FLIGHT: usize = 4;
+const MAX_DECODERS: usize = 4;
+const MAX_DECODER_WAITERS: usize = 32;
+const DECODER_WAIT: Duration = Duration::from_millis(100);
 
 pub struct IngestApp {
     app_id: String,
@@ -29,14 +33,15 @@ pub struct IngestApp {
 }
 
 pub struct Ingest {
-    apps: Vec<IngestApp>,
+    apps: BTreeMap<String, Arc<IngestApp>>,
     credentials: CredentialManager,
-    remote_settings: std::collections::BTreeMap<String, telemetry_schema::RemoteSettings>,
     failed_requests: Option<Arc<std::sync::atomic::AtomicU64>>,
-    journal: Mutex<Journal>,
+    journal: Arc<Mutex<Journal>>,
+    writer: Writer,
     processing_ready: Arc<AtomicBool>,
     storage_open: Arc<AtomicBool>,
     slots: Arc<Semaphore>,
+    decoder_waiters: Semaphore,
 }
 
 struct RateWindow {
@@ -64,6 +69,10 @@ impl IngestApp {
         self
     }
 
+    pub fn id(&self) -> &str {
+        &self.app_id
+    }
+
     fn allow_request(&self) -> bool {
         let mut rate = self.rate.lock().expect("rate lock");
         if rate.start.elapsed() >= RATE_INTERVAL {
@@ -86,23 +95,21 @@ impl Ingest {
         processing_ready: Arc<AtomicBool>,
         storage_open: Arc<AtomicBool>,
     ) -> Self {
+        let journal = Arc::new(Mutex::new(journal));
         Self {
-            apps,
+            apps: apps
+                .into_iter()
+                .map(|app| (app.app_id.clone(), Arc::new(app)))
+                .collect(),
             credentials,
-            remote_settings: Default::default(),
             failed_requests: None,
-            journal: Mutex::new(journal),
+            writer: Writer::spawn(journal.clone(), storage_open.clone()),
+            journal,
             processing_ready,
             storage_open,
-            slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            slots: Arc::new(Semaphore::new(MAX_DECODERS)),
+            decoder_waiters: Semaphore::new(MAX_DECODER_WAITERS),
         }
-    }
-    pub fn with_remote_settings(
-        mut self,
-        settings: std::collections::BTreeMap<String, telemetry_schema::RemoteSettings>,
-    ) -> Self {
-        self.remote_settings = settings;
-        self
     }
     pub fn with_failed_requests(
         mut self,
@@ -110,6 +117,17 @@ impl Ingest {
     ) -> Self {
         self.failed_requests = counter;
         self
+    }
+
+    async fn decoder_slot(&self) -> Option<OwnedSemaphorePermit> {
+        if let Ok(slot) = self.slots.clone().try_acquire_owned() {
+            return Some(slot);
+        }
+        let _waiting = self.decoder_waiters.try_acquire().ok()?;
+        tokio::time::timeout(DECODER_WAIT, self.slots.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
     }
 }
 
@@ -124,7 +142,6 @@ pub fn routes(ingest: Ingest) -> Router {
             count_failures,
         ))
         .route("/health/ready", axum::routing::get(ready))
-        .route("/v1/config", axum::routing::get(remote_settings))
         .with_state(ingest)
 }
 
@@ -163,6 +180,7 @@ async fn count_failures(
 async fn ready(State(ingest): State<Arc<Ingest>>) -> StatusCode {
     if !ingest.processing_ready.load(Ordering::Relaxed)
         || !ingest.storage_open.load(Ordering::Relaxed)
+        || !ingest.writer.has_capacity()
     {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
@@ -182,39 +200,6 @@ async fn ready(State(ingest): State<Arc<Ingest>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
-}
-
-async fn remote_settings(State(ingest): State<Arc<Ingest>>, headers: HeaderMap) -> Response {
-    let app_id = match ingest
-        .credentials
-        .authorize(CredentialRole::Ingestion, &headers)
-    {
-        Ok(Some(app_id)) => app_id,
-        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(_) => {
-            return Format::Json.retry(
-                StatusCode::SERVICE_UNAVAILABLE,
-                14,
-                "credentials unavailable",
-            )
-        }
-    };
-    let Some(app) = ingest.apps.iter().find(|app| app.app_id == app_id) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if !app.allow_request() {
-        return Format::Json.retry(StatusCode::TOO_MANY_REQUESTS, 8, "request rate exceeded");
-    }
-    let Some(settings) = ingest.remote_settings.get(&app_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(now) = crate::worker::unix_millis().and_then(|now| u64::try_from(now).ok()) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if settings.validate(&app_id, now).is_err() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    ([(header::CACHE_CONTROL, "no-store")], Json(settings)).into_response()
 }
 
 async fn logs(State(ingest): State<Arc<Ingest>>, request: Request) -> Response {
@@ -256,7 +241,7 @@ async fn ingest_request(ingest: Arc<Ingest>, signal: Signal, request: Request) -
             )
         }
     };
-    let Some(app_index) = ingest.apps.iter().position(|app| app.app_id == app_id) else {
+    let Some(application) = ingest.apps.get(&app_id).cloned() else {
         return response_format.retry(
             StatusCode::SERVICE_UNAVAILABLE,
             14,
@@ -266,11 +251,11 @@ async fn ingest_request(ingest: Arc<Ingest>, signal: Signal, request: Request) -
     if !ingest.storage_open.load(Ordering::Relaxed) {
         return response_format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "storage pressure");
     }
-    if !ingest.apps[app_index].allow_request() {
+    if !application.allow_request() {
         return response_format.retry(StatusCode::TOO_MANY_REQUESTS, 8, "request rate exceeded");
     }
-    let Ok(slot) = ingest.slots.clone().try_acquire_owned() else {
-        return response_format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "ingestion busy");
+    let Some(slot) = ingest.decoder_slot().await else {
+        return response_format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "decoders busy");
     };
     let (parts, body) = request.into_parts();
     let Some(format) = format else {
@@ -315,43 +300,40 @@ async fn ingest_request(ingest: Arc<Ingest>, signal: Signal, request: Request) -
             );
         }
     };
-    match tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        if gzip {
-            let mut decompressed = Vec::new();
-            if MultiGzDecoder::new(body.as_ref())
-                .take(max_bytes as u64 + 1)
-                .read_to_end(&mut decompressed)
-                .is_err()
-            {
-                return response_format.failure(StatusCode::BAD_REQUEST, 3, "invalid gzip request");
-            }
-            persist(
-                &ingest,
-                &ingest.apps[app_index],
-                format,
-                signal,
-                received_at_unix_ms,
-                &decompressed,
-            )
-        } else {
-            persist(
-                &ingest,
-                &ingest.apps[app_index],
-                format,
-                signal,
-                received_at_unix_ms,
-                &body,
-            )
-        }
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(_) => {
-            response_format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "ingestion unavailable")
-        }
+    let app = application.clone();
+    let Ok((slot, decoded)) =
+        tokio::task::spawn_blocking(move || (slot, decode(&app, format, signal, gzip, &body)))
+            .await
+    else {
+        return format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "ingestion unavailable");
+    };
+    let Decoded { records, rejected } = match decoded {
+        Ok(decoded) => decoded,
+        Err((status, code, message)) => return format.failure(status, code, message),
+    };
+    if records.is_empty() {
+        return export_response(format, signal, rejected);
     }
+    let journal_signal = match signal {
+        Signal::Logs => server_storage::Signal::Logs,
+        Signal::Metrics => server_storage::Signal::Metrics,
+        Signal::Traces => server_storage::Signal::Traces,
+    };
+    let receipt = ingest
+        .writer
+        .enqueue(application, journal_signal, received_at_unix_ms, records);
+    drop(slot);
+    let Some(receipt) = receipt else {
+        return format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "journal queue busy");
+    };
+    if !matches!(receipt.await, Ok(true)) {
+        return format.retry(
+            StatusCode::SERVICE_UNAVAILABLE,
+            14,
+            "journal unavailable or full",
+        );
+    }
+    export_response(format, signal, rejected)
 }
 
 #[derive(Clone, Copy)]
@@ -432,85 +414,69 @@ fn encoding(headers: &HeaderMap) -> Result<bool, &'static str> {
     }
 }
 
-fn persist(
-    ingest: &Ingest,
+fn decode(
     app: &IngestApp,
     format: Format,
     signal: Signal,
-    received_at_unix_ms: i64,
-    data: &[u8],
-) -> Response {
+    gzip: bool,
+    body: &[u8],
+) -> Result<Decoded, (StatusCode, u8, &'static str)> {
+    let mut decompressed = Vec::new();
+    let data = if gzip {
+        MultiGzDecoder::new(body)
+            .take(format.max_bytes() as u64 + 1)
+            .read_to_end(&mut decompressed)
+            .map_err(|_| (StatusCode::BAD_REQUEST, 3, "invalid gzip request"))?;
+        decompressed.as_slice()
+    } else {
+        body
+    };
     let result = match format {
-        Format::Json => server_otlp::decode_registered(signal, &app.app_id, data, &app.policy),
+        Format::Json => server_otlp::decode_registered(signal, app.id(), data, &app.policy),
         #[cfg(feature = "protobuf")]
         Format::Protobuf => {
-            server_otlp::decode_protobuf_registered(signal, &app.app_id, data, &app.policy)
+            server_otlp::decode_protobuf_registered(signal, app.id(), data, &app.policy)
         }
     };
-    let decoded = match result {
-        Ok(decoded) => decoded,
-        Err(DecodeError::AppMismatch) => {
-            return format.failure(
-                StatusCode::FORBIDDEN,
-                7,
-                "resource app does not match ingestion credential",
-            )
-        }
-        Err(DecodeError::TooLarge | DecodeError::TooManyRecords) => {
-            return format.failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                8,
-                "OTLP request exceeds resource limits",
-            )
-        }
-        Err(_) => {
-            return format.failure(
-                StatusCode::BAD_REQUEST,
-                3,
-                "invalid or unsupported OTLP request",
-            )
-        }
-    };
-    let (journal_signal, rejected_field) = match signal {
-        Signal::Logs => (server_storage::Signal::Logs, "rejectedLogRecords"),
-        Signal::Metrics => (server_storage::Signal::Metrics, "rejectedDataPoints"),
-        Signal::Traces => (server_storage::Signal::Traces, "rejectedSpans"),
-    };
-    if !decoded.records.is_empty() {
-        let rows: Vec<_> = decoded
-            .records
-            .iter()
-            .map(|record| Record {
-                payload: &record.payload,
-                delivery_key: record.delivery_key.as_deref(),
-            })
-            .collect();
-        let committed = ingest.journal.lock().is_ok_and(|mut journal| {
-            journal
-                .append(&app.app_id, journal_signal, received_at_unix_ms, &rows)
-                .is_ok()
-        });
-        if !committed {
-            return format.retry(
-                StatusCode::SERVICE_UNAVAILABLE,
-                14,
-                "journal unavailable or full",
-            );
-        }
-    }
+    result.map_err(|error| match error {
+        DecodeError::AppMismatch => (
+            StatusCode::FORBIDDEN,
+            7,
+            "resource app does not match ingestion credential",
+        ),
+        DecodeError::TooLarge | DecodeError::TooManyRecords => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            8,
+            "OTLP request exceeds resource limits",
+        ),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            3,
+            "invalid or unsupported OTLP request",
+        ),
+    })
+}
+
+fn export_response(format: Format, signal: Signal, rejected: usize) -> Response {
     #[cfg(feature = "protobuf")]
     if matches!(format, Format::Protobuf) {
         return protobuf_response(
             StatusCode::OK,
-            server_otlp::encode_protobuf_response(signal, decoded.rejected),
+            server_otlp::encode_protobuf_response(signal, rejected),
         );
     }
-    if decoded.rejected == 0 {
+    let _ = format;
+    if rejected == 0 {
         return Json(json!({})).into_response();
     }
+    let rejected_field = match signal {
+        Signal::Logs => "rejectedLogRecords",
+        Signal::Metrics => "rejectedDataPoints",
+        Signal::Traces => "rejectedSpans",
+    };
     Json(json!({
         "partialSuccess": {
-            rejected_field: decoded.rejected.to_string(),
+            rejected_field: rejected.to_string(),
             "errorMessage": "invalid or unsupported records"
         }
     }))

@@ -1,5 +1,8 @@
 # Synthetic loopback ingestion benchmark
 
+For a workload spread across many apps, use [the fleet benchmark and
+operator guide](../docs/operations/fleet-capacity.md#measure-before-rollout).
+
 Build a server binary, then supply it to the benchmark. The harness launches
 a disposable service with SQLite WAL and a private temporary archive.
 

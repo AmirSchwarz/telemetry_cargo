@@ -68,10 +68,15 @@ generated ingestion token. Use synthetic data with explicit consent.
 
 The service enforces a 4 MiB compressed and expanded request limit where
 gzip is enabled, 1,024 records per request, and a 10-second body read
-deadline. The server allows four concurrent ingest requests across apps
-and defaults to 20 requests per app per one-second window. The journal has default
-logical limits of 250,000 records and 256 MiB. SQLite pages, indexes and
-WAL files count separately toward disk usage. Incompatible records return
+deadline. Four shared slots cover request bodies and decoding. Up to
+32 authenticated requests can wait for a decoder for up to 100 ms
+before the server reads their body. The
+writer queues up to 128 decoded requests, with a shared 16 MiB budget
+that also covers the group being committed. Each request receives its
+success response after the group's durable SQLite commit. By default,
+the server allows 20 requests per app per one-second window. The journal
+has logical limits of 250,000 records and 256 MiB. SQLite pages, indexes
+and WAL files count separately toward disk usage. Incompatible records return
 OTLP partial success with a rejected count. Resource/app identity mismatch
 rejects the request. The JSON subset currently covers built-in SDK schemas.
 
@@ -79,9 +84,12 @@ rejects the request. The JSON subset currently covers built-in SDK schemas.
 ## Download and alert credentials
 
 Generate a distinct credential with `telemetry-server generate-analysis-token`.
-Set `TELEMETRY_ANALYSIS_HASH_FILE` to the path containing its hash. The read
-API is disabled when the file is unconfigured. Pass the corresponding token
+In single-app mode, set `TELEMETRY_ANALYSIS_HASH_FILE` to the path containing
+its hash. In fleet mode, use each app's `analysis_hashes` or issue a managed
+analysis token through the admin interface. The read API requires a valid
+analysis credential for the requested app. Pass the corresponding token
 file to [telemetryctl](../../crates/telemetryctl/README.md) to sync Parquet.
+For multiple apps, sync each app with its own analysis credential and cache.
 The API serves application-scoped manifest pages, immutable ranged
 downloads with ETags, app-scoped partition entries, schema metadata,
 error summaries, and notification receipts. Download caches
@@ -97,11 +105,13 @@ receipt write.
 
 ## Disk budget
 
-On Unix, the service samples the allocated or apparent size of the SQLite
-database and sidecars and the regular files in the dedicated archive
-directory, including staging files. Set `TELEMETRY_DISK_QUOTA_BYTES` to a
-positive global quota. The optional quota reports pressure at 80% and 90%
-and pauses ingestion at 95%. `TELEMETRY_DISK_RESERVE_BYTES` defaults to
+On Unix, the service checks available space on the journal and archive
+filesystems. Set `TELEMETRY_DISK_QUOTA_BYTES` to enable file-by-file quota
+measurement, including staging files. The optional quota reports pressure
+at 80% and 90% and pauses ingestion at 95%. Its scan limit is 100,000
+archive directory entries. For fleets with larger archives, use a
+dedicated or quota-backed filesystem and omit this application-level
+scan. `TELEMETRY_DISK_RESERVE_BYTES` defaults to
 128 MiB of available capacity on each storage filesystem. Reaching that
 reserve pauses ingestion and background writes. Filesystem allocation can change between samples.
 
@@ -150,7 +160,11 @@ archives.
 
 Each recurring seal takes a snapshot of eligible journal sequences. Records
 accepted during that seal stay available for the next window, which avoids
-producing a series of small files under steady ingestion.
+producing a series of small files under steady ingestion. The row target
+for starting a seal grows with the configured fleet, from 8,192 to 65,536
+pending rows. Sealing also starts when the 15-minute timer fires or either
+logical journal budget reaches roughly 75% of capacity. Download freshness
+includes the time needed to finish publishing a seal.
 
 Set `TELEMETRY_ENABLE_COMPACTION=1` to let the background worker merge
 pairs of small files from the same partition when journal work is drained
@@ -172,7 +186,9 @@ Downloaded caches and backups have separate retention. See the
 To serve multiple applications, set `TELEMETRY_APPS_FILE` to a JSON object
 with an `apps` array. Each entry supplies `id`, `ingestion_hashes`, optional
 `analysis_hashes`, and the corresponding `vocabulary` object. The service
-accepts up to 16 apps and eight configured hash seeds per role and app.
+accepts up to 1,024 apps and eight configured hash seeds per role and app,
+with a 16 MiB app configuration limit. Distribute ingestion credentials
+to the apps. Keep analysis credentials on trusted operator systems.
 An entry can set `requests_per_second` between 1 and 200. The default is
 20 requests per second per app, subject to the shared in-flight limit.
 Generate seeds with the token subcommands and put only their hash values
@@ -234,9 +250,12 @@ removal, honors leases, and retains deletion grace. Disabling eviction stops
 new quota retirements. Earlier retirements can still finish.
 
 Set `TELEMETRY_REMOTE_SETTINGS_FILE` to an array of versioned per-app settings.
-The token-scoped `GET /v1/config` returns the app's active policy. Each
+An analysis credential can read its app's active policy through `GET /v1/config`.
+Upload credentials authorize only ingestion. Keep analysis credentials on
+trusted operator systems. Each
 policy carries `schema_version`, `app_id`, `revision`,
 `expires_at_unix_ms`, `upload_interval_ms`, and `batch_size`.
-Rust clients explicitly fetch and apply this policy. Their own consent,
-collection vocabulary, and workload ceilings stay in force. Expired
-settings revert to local upload behavior.
+Trusted operators can fetch and distribute the policy through their existing
+app configuration channel. Rust clients can apply the received policy
+explicitly. Their consent, vocabulary, and workload ceilings stay in force.
+Expired settings revert to local upload behavior.

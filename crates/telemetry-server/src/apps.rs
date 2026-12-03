@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::env;
 use std::num::NonZeroU32;
 
-const MAX_APPS: usize = 16;
-const MAX_TOKENS_PER_SCOPE: usize = 8;
-const MAX_APPLICATION_FILE: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_APPS: usize = 1_024;
+pub(crate) const MAX_TOKENS_PER_SCOPE: usize = 8;
+const MAX_APPLICATION_FILE: usize = 16 * 1024 * 1024;
 const MAX_APP_REQUESTS_PER_SECOND: u32 = 200;
 
 pub struct Application {
@@ -64,7 +64,7 @@ pub fn load() -> Result<Vec<Application>, Box<dyn std::error::Error>> {
 
 fn validate(configuration: Configuration) -> Result<Vec<Application>, Box<dyn std::error::Error>> {
     if !(1..=MAX_APPS).contains(&configuration.apps.len()) {
-        return Err("configure between one and 16 applications".into());
+        return Err(format!("configure between one and {MAX_APPS} applications").into());
     }
     let mut ids = BTreeSet::new();
     let mut hashes = BTreeSet::new();
@@ -169,5 +169,17 @@ mod tests {
         assert!(
             validate(serde_json::from_value(json!({"apps": [first, other]})).unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn configures_a_fleet_and_enforces_its_upper_bound() {
+        let config = |count| {
+            let apps: Vec<_> = (0..count)
+                .map(|index| entry(&format!("fleet.{index}"), format!("{index:064x}")))
+                .collect();
+            serde_json::from_value(json!({"apps": apps})).unwrap()
+        };
+        assert_eq!(validate(config(MAX_APPS)).unwrap().len(), MAX_APPS);
+        assert!(validate(config(MAX_APPS + 1)).is_err());
     }
 }

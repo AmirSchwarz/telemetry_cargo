@@ -8,11 +8,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use server_errors::{sqlite, Fingerprint};
 use server_storage::{ArchiveLeaseAcquire, ArchiveLeaseRead, ArchivedFile, Journal};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use telemetry_schema::RemoteSettings;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, Take};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -27,6 +29,7 @@ pub struct ReadApi {
     database: PathBuf,
     slots: Arc<Semaphore>,
     retention_enabled: bool,
+    remote_settings: BTreeMap<String, RemoteSettings>,
 }
 
 impl ReadApi {
@@ -44,7 +47,13 @@ impl ReadApi {
             database,
             slots: Arc::new(Semaphore::new(4)),
             retention_enabled,
+            remote_settings: BTreeMap::new(),
         }
+    }
+
+    pub fn with_remote_settings(mut self, settings: BTreeMap<String, RemoteSettings>) -> Self {
+        self.remote_settings = settings;
+        self
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
@@ -90,6 +99,7 @@ pub fn routes(api: ReadApi) -> Router {
         )
         .route("/api/v1/partitions", get(partitions))
         .route("/api/v1/files/{id}", get(download))
+        .route("/v1/config", get(remote_settings))
         .with_state(Arc::new(api))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
@@ -100,6 +110,20 @@ pub fn routes(api: ReadApi) -> Router {
                 response
             },
         ))
+}
+
+async fn remote_settings(
+    State(api): State<Arc<ReadApi>>,
+    headers: HeaderMap,
+) -> Result<Json<RemoteSettings>, StatusCode> {
+    let app = api.authenticate(&headers)?;
+    let _slot = api.slot()?;
+    let settings = api.remote_settings.get(&app).ok_or(StatusCode::NOT_FOUND)?;
+    let now = u64::try_from(archive_now()?).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    settings
+        .validate(&app, now)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(settings.clone()))
 }
 
 async fn apps(

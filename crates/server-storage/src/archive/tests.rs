@@ -83,6 +83,18 @@ fn journal_usage(journal: &Journal) -> (i64, i64) {
         .unwrap()
 }
 
+fn catalog_without_reclaim(
+    connection: &mut Connection,
+    selection: &Selection,
+    artifact: &Artifact,
+) {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    catalog(&transaction, selection, artifact).unwrap();
+    transaction.commit().unwrap();
+}
+
 #[test]
 fn processing_and_marker_rollback_together() {
     let archive = TestArchive::new();
@@ -241,6 +253,62 @@ fn verifies_renamed_file_against_intent_before_catalog_commit() {
 }
 
 #[test]
+fn rolls_back_catalog_and_retries_durable_file_when_reclaim_fails() {
+    let archive = TestArchive::new();
+    let mut journal = archive.journal();
+    append(&mut journal, "a", LOG, Some(b"key"));
+    append(&mut journal, "a", LOG, None);
+    assert_eq!(process(&mut journal), 2);
+    let initial_usage = journal_usage(&journal);
+    journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_reclaim BEFORE UPDATE OF payload ON ingestion_journal
+             WHEN NEW.payload = '' BEGIN SELECT RAISE(ABORT, 'fixture reclaim error'); END;",
+        )
+        .unwrap();
+
+    assert!(matches!(
+        journal.seal_next(&archive.directory(), SEAL),
+        Err(SealError::Sqlite(_))
+    ));
+    assert_eq!(journal.archive_snapshot("a").unwrap(), 0);
+    assert_eq!(journal_usage(&journal), initial_usage);
+    let intact_rows: usize = journal
+        .connection
+        .query_row(
+            "SELECT count(*) FROM ingestion_journal WHERE payload = ?1 AND archive_file_id IS NULL",
+            [LOG],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(intact_rows, 2);
+
+    // A lower watermark cannot find new work. The claimed intent survived.
+    let intent = claim(&mut journal.connection, SEAL, 0).unwrap().unwrap();
+    let artifact = intent.artifact.unwrap();
+    let path = archive.directory().join(intent.selection.file_name());
+    let bytes = fs::read(&path).unwrap();
+    journal
+        .connection
+        .execute_batch("DROP TRIGGER fail_reclaim;")
+        .unwrap();
+    drop(journal);
+    let mut journal = archive.journal();
+    let sealed = journal
+        .seal_next_through(&archive.directory(), SEAL, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sealed.id, intent.selection.first);
+    assert_eq!(sealed.row_count, 2);
+    assert_eq!(sealed.blake3, artifact.checksum);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(journal_usage(&journal), (0, 0));
+    assert_eq!(append(&mut journal, "a", LOG, Some(b"key")).duplicates, 1);
+    assert_eq!(journal.seal_next(&archive.directory(), SEAL).unwrap(), None);
+}
+
+#[test]
 fn published_catalog_survives_restart_before_reclaim() {
     let archive = TestArchive::new();
     let mut journal = archive.journal();
@@ -250,7 +318,7 @@ fn published_catalog_survives_restart_before_reclaim() {
         .unwrap()
         .unwrap();
     let artifact = ensure_published(&journal.connection, &archive.directory(), &intent).unwrap();
-    catalog(&mut journal.connection, &intent.selection, &artifact).unwrap();
+    catalog_without_reclaim(&mut journal.connection, &intent.selection, &artifact);
     let original_id = intent.selection.first;
     let stored = archive.directory().join(intent.selection.file_name());
     let moved = archive.0.join("file-held");
@@ -421,7 +489,7 @@ fn prune_delivery_markers_waits_for_reclaim_and_expires_bounded_old_keys() {
         .unwrap()
         .unwrap();
     let artifact = ensure_published(&journal.connection, &archive.directory(), &intent).unwrap();
-    catalog(&mut journal.connection, &intent.selection, &artifact).unwrap();
+    catalog_without_reclaim(&mut journal.connection, &intent.selection, &artifact);
     let horizon = std::time::Duration::from_millis(100);
     assert_eq!(journal.prune_delivery_markers(111, horizon, 1).unwrap(), 0);
 
@@ -693,7 +761,7 @@ fn retirement_waits_for_journal_reclaim() {
         .unwrap()
         .unwrap();
     let artifact = ensure_published(&journal.connection, &archive.directory(), &intent).unwrap();
-    catalog(&mut journal.connection, &intent.selection, &artifact).unwrap();
+    catalog_without_reclaim(&mut journal.connection, &intent.selection, &artifact);
     assert_eq!(journal.retire_archives(11, 0, 100).unwrap(), 0);
     reclaim(&mut journal.connection, &intent.selection).unwrap();
     assert_eq!(journal.retire_archives(10, 0, 100).unwrap(), 0);

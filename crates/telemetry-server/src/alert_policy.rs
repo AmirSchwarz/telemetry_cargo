@@ -55,7 +55,7 @@ pub fn load(app_ids: &[String]) -> Result<Rules, Box<dyn std::error::Error>> {
     if env::var_os("TELEMETRY_ALERT_POLICIES_FILE").is_none() {
         return Ok(BTreeMap::new());
     }
-    let body = read_config_file("TELEMETRY_ALERT_POLICIES_FILE", 128 * 1024)?;
+    let body = read_config_file("TELEMETRY_ALERT_POLICIES_FILE", 2 * 1024 * 1024)?;
     let input: BTreeMap<String, RuleConfig> = serde_json::from_str(&body)?;
     input
         .into_iter()

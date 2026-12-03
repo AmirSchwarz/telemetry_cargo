@@ -8,6 +8,7 @@ cargo build --release --locked -p telemetry-server -p telemetryctl
 
 Add `--features telemetry-server/protobuf` to enable OTLP/HTTP Protobuf.
 Ingestion and credentials are described in [local ingestion](local-ingestion.md).
+See [fleet capacity](fleet-capacity.md) for sizing and load validation.
 Keep the listener on loopback and terminate TLS at a local reverse proxy.
 Configure request and connection limits at the proxy, and forward the
 Authorization header. Keep admin routes on a restricted HTTPS listener
