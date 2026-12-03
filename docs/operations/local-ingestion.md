@@ -193,6 +193,8 @@ An entry can set `requests_per_second` between 1 and 200. The default is
 20 requests per second per app, subject to the shared in-flight limit.
 Generate seeds with the token subcommands and put only their hash values
 in the configuration. The single-app environment remains supported.
+Automated app registration and ingestion key rotation are available through
+the [admin REST API](admin-api.md).
 
 With admin enabled, the Tokens page issues and revokes app-scoped credentials.
 The plaintext is shown once. New requests use the updated credential set.

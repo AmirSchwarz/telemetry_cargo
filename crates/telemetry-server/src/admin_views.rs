@@ -1,3 +1,4 @@
+use crate::credentials::CredentialManager;
 use crate::read_api::format_fingerprint;
 use axum::{
     extract::{Query, State},
@@ -25,11 +26,11 @@ const STYLES: &str = "body{margin:0;background:#f4f6fb;color:#172131;font:1rem/1
 struct AdminViews {
     admin: Admin,
     database: PathBuf,
-    app_ids: Vec<String>,
+    credentials: CredentialManager,
     work: Arc<Semaphore>,
 }
 
-pub fn routes(admin: Admin, database: PathBuf, app_ids: Vec<String>) -> Router {
+pub fn routes(admin: Admin, database: PathBuf, credentials: CredentialManager) -> Router {
     Router::new()
         .route("/admin/applications", get(show))
         .route("/admin/alerts", get(show))
@@ -38,7 +39,7 @@ pub fn routes(admin: Admin, database: PathBuf, app_ids: Vec<String>) -> Router {
         .with_state(Arc::new(AdminViews {
             admin,
             database,
-            app_ids,
+            credentials,
             work: Arc::new(Semaphore::new(4)),
         }))
         .layer(axum::middleware::map_response(security_headers))
@@ -150,7 +151,8 @@ async fn show(
         "/admin/storage" => View::Storage,
         _ => return Err(StatusCode::NOT_FOUND),
     };
-    let app = scope(&context.app_ids, page.app.as_deref())?.to_owned();
+    let app_ids = context.credentials.app_ids().map_err(unavailable)?;
+    let app = scope(&app_ids, page.app.as_deref())?.to_owned();
     if page.after_id < 0 || page.before_id.is_some_and(|id| id <= 0) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -169,7 +171,7 @@ async fn show(
             .busy_timeout(Duration::from_secs(2))
             .map_err(unavailable)?;
         let snapshot = connection.transaction().map_err(unavailable)?;
-        let mut html = page_start(view, &app, &context.app_ids);
+        let mut html = page_start(view, &app, &app_ids);
         match view {
             View::Applications => applications(&snapshot, &app, &mut html)?,
             View::Alerts => alerts(&snapshot, &app, page.after_id, &mut html)?,

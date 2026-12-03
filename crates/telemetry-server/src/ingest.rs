@@ -241,12 +241,18 @@ async fn ingest_request(ingest: Arc<Ingest>, signal: Signal, request: Request) -
             )
         }
     };
-    let Some(application) = ingest.apps.get(&app_id).cloned() else {
-        return response_format.retry(
-            StatusCode::SERVICE_UNAVAILABLE,
-            14,
-            "application unavailable",
-        );
+    let application = match ingest.apps.get(&app_id) {
+        Some(application) => application.clone(),
+        None => match ingest.credentials.managed_ingest(&app_id) {
+            Ok(Some(application)) => application,
+            _ => {
+                return response_format.retry(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    14,
+                    "application unavailable",
+                )
+            }
+        },
     };
     if !ingest.storage_open.load(Ordering::Relaxed) {
         return response_format.retry(StatusCode::SERVICE_UNAVAILABLE, 14, "storage pressure");

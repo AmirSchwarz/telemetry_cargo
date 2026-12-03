@@ -1,4 +1,5 @@
 use crate::{
+    credentials::CredentialManager,
     read_api::{format_fingerprint, parse_fingerprint},
     worker::open_operational,
 };
@@ -24,18 +25,18 @@ const PAGE_SIZE: usize = 50;
 struct AdminErrors {
     admin: Admin,
     database: PathBuf,
-    app_ids: Vec<String>,
+    credentials: CredentialManager,
     work: Arc<Semaphore>,
 }
 
-pub fn routes(admin: Admin, database: PathBuf, app_ids: Vec<String>) -> Router {
+pub fn routes(admin: Admin, database: PathBuf, credentials: CredentialManager) -> Router {
     Router::new()
         .route("/admin/errors", get(list))
         .route("/admin/errors/{fingerprint}/state", post(change))
         .with_state(Arc::new(AdminErrors {
             admin,
             database,
-            app_ids,
+            credentials,
             work: Arc::new(Semaphore::new(4)),
         }))
         .layer(DefaultBodyLimit::max(2048))
@@ -78,9 +79,9 @@ async fn list(
         .try_acquire_owned()
         .map_err(unavailable)?;
     let after = page.after.as_deref().map(parse_fingerprint).transpose()?;
-    let app_id = scoped_app(&context, page.app.as_deref())?.to_owned();
+    let app_ids = context.credentials.app_ids().map_err(unavailable)?;
+    let app_id = scoped_app(&app_ids, page.app.as_deref())?.to_owned();
     let scope = app_id.clone();
-    let app_ids = context.app_ids.clone();
     let records = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let connection = open_operational(&context.database).map_err(unavailable)?;
@@ -171,7 +172,8 @@ async fn change(
         return Err(StatusCode::FORBIDDEN);
     }
     let fingerprint = parse_fingerprint(&fingerprint)?;
-    let app_id = scoped_app(&context, form.app.as_deref())?.to_owned();
+    let app_ids = context.credentials.app_ids().map_err(unavailable)?;
+    let app_id = scoped_app(&app_ids, form.app.as_deref())?.to_owned();
     let action = match form.action.as_str() {
         "acknowledge" => Action::Acknowledge,
         "investigate" => Action::Investigate,
@@ -217,13 +219,10 @@ async fn change(
     .map_err(unavailable)?
 }
 
-fn scoped_app<'a>(
-    context: &'a AdminErrors,
-    requested: Option<&str>,
-) -> Result<&'a str, StatusCode> {
+fn scoped_app<'a>(app_ids: &'a [String], requested: Option<&str>) -> Result<&'a str, StatusCode> {
     match requested {
-        Some(id) => context.app_ids.iter().find(|app| app.as_str() == id),
-        None => context.app_ids.first(),
+        Some(id) => app_ids.iter().find(|app| app.as_str() == id),
+        None => app_ids.first(),
     }
     .map(String::as_str)
     .ok_or(StatusCode::NOT_FOUND)

@@ -1,3 +1,4 @@
+mod admin_api;
 mod admin_errors;
 mod admin_views;
 mod alert_policy;
@@ -7,6 +8,7 @@ mod credentials;
 mod disk;
 mod ingest;
 mod ingest_writer;
+mod machine_auth;
 mod notify;
 mod outbox;
 mod read_api;
@@ -30,6 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("generate-ingestion-token" | "generate-analysis-token") => {
             let (token, digest) = auth::generate_token()?;
+            println!("token={token}\nhash={digest}");
+            Ok(())
+        }
+        Some("generate-admin-api-token") => {
+            let (token, digest) = machine_auth::generate_token()?;
             println!("token={token}\nhash={digest}");
             Ok(())
         }
@@ -193,10 +200,37 @@ fn archive_retention(
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let api_key = env::var_os("TELEMETRY_ADMIN_API_HASH_FILE")
+        .map(|_| {
+            let hash = read_config_file("TELEMETRY_ADMIN_API_HASH_FILE", 128)?;
+            machine_auth::AdminApiKey::parse(hash.trim())
+                .ok_or_else(|| io::Error::other("invalid admin API credential hash"))
+        })
+        .transpose()?;
+    let mut applications = if env::var_os("TELEMETRY_APPS_FILE").is_some()
+        || env::var_os("TELEMETRY_APP_ID").is_some()
+    {
+        apps::load()?
+    } else {
+        Vec::new()
+    };
+    let journal_path = journal_path()?;
+    check_state_directory(&journal_path)?;
+    let limits = journal_limits();
+    let archive_path = PathBuf::from(
+        env::var_os("TELEMETRY_ARCHIVE_DIRECTORY").ok_or("missing archive directory")?,
+    );
+    let archive_path = archive_path.canonicalize()?;
+    check_private_directory(&archive_path)?;
+    let journal = Journal::open(&journal_path, limits)?;
+    applications.extend(CredentialManager::load_managed(&journal_path)?);
+    if applications.is_empty() && api_key.is_none() {
+        return Err("configure an application or enable the admin API to register one".into());
+    }
     let mut ingestion = Vec::new();
     let mut seeds = Vec::new();
     let mut app_ids = Vec::new();
-    for application in apps::load()? {
+    for application in applications {
         app_ids.push(application.id.clone());
         for (role, tokens) in [
             (CredentialRole::Ingestion, application.ingestion),
@@ -219,15 +253,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         &env::var("TELEMETRY_SOURCE_URL")?,
         &env::var("TELEMETRY_SOURCE_REVISION")?,
     )?;
-    let journal_path = journal_path()?;
-    check_state_directory(&journal_path)?;
-    let limits = journal_limits();
-    let archive_path = PathBuf::from(
-        env::var_os("TELEMETRY_ARCHIVE_DIRECTORY").ok_or("missing archive directory")?,
-    );
-    let archive_path = archive_path.canonicalize()?;
-    check_private_directory(&archive_path)?;
-    let journal = Journal::open(&journal_path, limits)?;
     journal.bind_archive_directory(&archive_path)?;
     let mut worker = worker::Worker::new(
         Journal::open(&journal_path, limits)?,
@@ -279,7 +304,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         return Err("quota eviction requires TELEMETRY_DISK_QUOTA_BYTES".into());
     }
     worker.enable_quota_eviction(quota_eviction);
-    let retention_enabled = !retention.is_empty() || quota_eviction;
+    let inherited_archive = if api_key.is_some() {
+        archive_retention(&retention_config, "", global_archive_age)?
+    } else {
+        None
+    };
+    let retention_enabled = !retention.is_empty() || inherited_archive.is_some() || quota_eviction;
     worker.set_archive_retention(retention);
     let compaction_enabled =
         env::var_os("TELEMETRY_ENABLE_COMPACTION").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -315,6 +345,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let bind = bind_address()?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let credentials = CredentialManager::open(&journal_path, app_ids.clone(), seeds)?;
+    if api_key.is_some() {
+        worker.set_live_app_defaults(
+            credentials.clone(),
+            app_ids.len(),
+            inherited_archive,
+            global_fingerprint_age,
+        );
+    }
     let read_api = Some(
         read_api::ReadApi::new(
             credentials.clone(),
@@ -325,7 +363,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_remote_settings(remote_settings),
     );
-    let admin =
+    let mut admin =
         if env::var_os("TELEMETRY_ENABLE_ADMIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
             let totp = env::var_os("TELEMETRY_ADMIN_TOTP_FILE")
                 .map(|_| read_config_file("TELEMETRY_ADMIN_TOTP_FILE", 256))
@@ -336,18 +374,25 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .merge(admin_errors::routes(
                         admin.clone(),
                         journal_path.clone(),
-                        app_ids.clone(),
+                        credentials.clone(),
                     ))
                     .merge(admin_views::routes(
                         admin.clone(),
                         journal_path.clone(),
-                        app_ids.clone(),
+                        credentials.clone(),
                     ))
                     .merge(token_admin::routes(admin, credentials.clone())),
             )
         } else {
             None
         };
+    if let Some(key) = api_key {
+        admin = Some(
+            admin
+                .unwrap_or_default()
+                .merge(admin_api::routes(key, credentials.clone())),
+        );
+    }
     let quiet = match env::var("TELEMETRY_NTFY_QUIET_UTC") {
         Ok(value) => Some(
             outbox::QuietHours::parse(&value)

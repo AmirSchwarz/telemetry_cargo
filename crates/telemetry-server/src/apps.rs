@@ -1,5 +1,6 @@
 use crate::{auth::TokenHash, read_config_file};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use server_otlp::{IdentifierPolicy, IdentifierVocabulary};
 use std::collections::BTreeSet;
 use std::env;
@@ -7,7 +8,7 @@ use std::num::NonZeroU32;
 
 pub(crate) const MAX_APPS: usize = 1_024;
 pub(crate) const MAX_TOKENS_PER_SCOPE: usize = 8;
-const MAX_APPLICATION_FILE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_APPLICATION_FILE: usize = 16 * 1024 * 1024;
 const MAX_APP_REQUESTS_PER_SECOND: u32 = 200;
 
 pub struct Application {
@@ -16,6 +17,31 @@ pub struct Application {
     pub analysis: Vec<TokenHash>,
     pub policy: IdentifierPolicy,
     pub requests_per_second: Option<NonZeroU32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedAppConfig {
+    pub id: String,
+    pub vocabulary: Value,
+    pub requests_per_second: Option<NonZeroU32>,
+}
+
+impl ManagedAppConfig {
+    pub fn into_application(self) -> Result<Application, Box<dyn std::error::Error>> {
+        telemetry_schema::validate_id(&self.id)?;
+        if matches!(self.id.as_str(), "." | "..") {
+            return Err("managed application ID must be an addressable URL segment".into());
+        }
+        validate_request_rate(self.requests_per_second)?;
+        Ok(Application {
+            id: self.id,
+            ingestion: Vec::new(),
+            analysis: Vec::new(),
+            policy: IdentifierPolicy::new(serde_json::from_value(self.vocabulary)?)?,
+            requests_per_second: self.requests_per_second,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,14 +105,7 @@ fn validate(configuration: Configuration) -> Result<Vec<Application>, Box<dyn st
             if entry.ingestion_hashes.is_empty() {
                 return Err("each application requires an ingestion credential".into());
             }
-            if entry
-                .requests_per_second
-                .is_some_and(|rate| rate.get() > MAX_APP_REQUESTS_PER_SECOND)
-            {
-                return Err(
-                    "application ingestion request rate must be at most 200 per second".into(),
-                );
-            }
+            validate_request_rate(entry.requests_per_second)?;
             Ok(Application {
                 id: entry.id,
                 ingestion: scope(entry.ingestion_hashes, &mut hashes)?,
@@ -96,6 +115,13 @@ fn validate(configuration: Configuration) -> Result<Vec<Application>, Box<dyn st
             })
         })
         .collect()
+}
+
+fn validate_request_rate(rate: Option<NonZeroU32>) -> Result<(), &'static str> {
+    if rate.is_some_and(|rate| rate.get() > MAX_APP_REQUESTS_PER_SECOND) {
+        return Err("application ingestion request rate must be at most 200 per second");
+    }
+    Ok(())
 }
 
 fn scope(

@@ -13,6 +13,7 @@ Keep the listener on loopback and terminate TLS at a local reverse proxy.
 Configure request and connection limits at the proxy, and forward the
 Authorization header. Keep admin routes on a restricted HTTPS listener
 where possible. Retain the source offer response headers.
+Remote administration tools can use the opt-in [admin REST API](admin-api.md).
 
 ## systemd
 

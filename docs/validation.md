@@ -203,3 +203,13 @@ The [fleet capacity report](operations/fleet-capacity.md)
 records the 1,000-app upload isolation checks, journal recovery, and archive
 publication measurements. The earlier HTTPS rehearsal covers decoded
 downloads and export formats with independent native SDK sessions.
+
+## Admin REST provisioning
+
+`python3 tests/admin_api_conformance.py --server target/debug/telemetry-server`
+passed against a disposable loopback instance. It registered apps on an
+empty shard, uploaded immediately, rotated and revoked scoped upload keys,
+verified role separation and one-time key responses, and checked that
+managed apps still accepted uploads after restart with the admin API
+disabled. The workspace suite also verifies inherited worker policies and
+transactional rollback if the first upload key cannot be saved.

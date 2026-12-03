@@ -1,0 +1,261 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Telemetry Admin API",
+    "version": "1.0.0",
+    "description": "Register applications and manage their upload-only ingestion tokens. All operations require the dedicated administrative API bearer."
+  },
+  "servers": [
+    { "url": "/admin/api/v1" }
+  ],
+  "security": [
+    { "AdminBearer": [] }
+  ],
+  "paths": {
+    "/apps": {
+      "get": {
+        "operationId": "listApps",
+        "summary": "List registered application IDs",
+        "responses": {
+          "200": {
+            "description": "Registered application IDs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["apps"],
+                  "properties": {
+                    "apps": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/AppId" }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "registerApp",
+        "summary": "Register an application and issue its first ingestion token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/NewApp" },
+              "example": {
+                "id": "example.app",
+                "vocabulary": {
+                  "releases": ["1.0.0"],
+                  "platforms": ["linux"],
+                  "sdk_versions": ["0.1.0"]
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/IssuedToken" },
+          "400": { "description": "Invalid JSON, app ID, vocabulary, or request rate" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "description": "Application already exists or a capacity limit was reached" },
+          "413": { "description": "Request body exceeds 256 KiB" },
+          "415": { "description": "Expected an application/json request body" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/apps/{app_id}/tokens": {
+      "parameters": [
+        { "$ref": "#/components/parameters/AppId" }
+      ],
+      "get": {
+        "operationId": "listIngestionTokens",
+        "summary": "List ingestion token metadata for an app",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Use the preceding page's next_after value to continue listing",
+            "schema": { "type": "integer", "format": "int64", "minimum": 0, "default": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Token metadata and an optional cursor for the next page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["tokens", "next_after"],
+                  "properties": {
+                    "tokens": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/TokenMetadata" }
+                    },
+                    "next_after": { "type": ["integer", "null"], "format": "int64", "minimum": 1 }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid cursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Unknown app" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "issueIngestionToken",
+        "summary": "Issue an ingestion token for an existing app",
+        "description": "Send an empty request body.",
+        "responses": {
+          "201": { "$ref": "#/components/responses/IssuedToken" },
+          "400": { "description": "Expected an empty request body" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Unknown app" },
+          "409": { "description": "Credential conflict or too many active credentials" },
+          "413": { "description": "Request body exceeds 256 KiB" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/apps/{app_id}/tokens/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/AppId" },
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/TokenId" }
+        }
+      ],
+      "delete": {
+        "operationId": "revokeIngestionToken",
+        "summary": "Revoke an app's ingestion token",
+        "responses": {
+          "204": { "description": "Token revoked" },
+          "400": { "description": "Invalid token ID" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Unknown app or ingestion token for that app" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getAdminApiDescription",
+        "summary": "Get the administrative API description",
+        "responses": {
+          "200": {
+            "description": "This OpenAPI document",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AdminBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated administrative API token with the admin_ prefix."
+      }
+    },
+    "parameters": {
+      "AppId": {
+        "name": "app_id",
+        "in": "path",
+        "required": true,
+        "schema": { "$ref": "#/components/schemas/AppId" }
+      }
+    },
+    "responses": {
+      "IssuedToken": {
+        "description": "Token issued. Store the plaintext token from this response because it is available only here.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["app_id", "id", "token"],
+              "properties": {
+                "app_id": { "$ref": "#/components/schemas/AppId" },
+                "id": { "$ref": "#/components/schemas/TokenId" },
+                "token": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid administrative API bearer",
+        "headers": {
+          "WWW-Authenticate": { "schema": { "type": "string", "const": "Bearer" } }
+        }
+      },
+      "Unavailable": {
+        "description": "Operations are at capacity or the store is unavailable"
+      }
+    },
+    "schemas": {
+      "AppId": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,96}$" },
+      "TokenId": { "type": "integer", "format": "int64", "minimum": 1 },
+      "TokenMetadata": {
+        "type": "object",
+        "required": ["app_id", "id", "role", "state"],
+        "properties": {
+          "app_id": { "$ref": "#/components/schemas/AppId" },
+          "id": { "$ref": "#/components/schemas/TokenId" },
+          "role": { "type": "string", "const": "ingestion" },
+          "state": { "type": "string", "enum": ["active", "revoked", "inactive"] }
+        }
+      },
+      "NewApp": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "vocabulary"],
+        "properties": {
+          "id": {
+            "allOf": [{ "$ref": "#/components/schemas/AppId" }],
+            "not": { "enum": [".", ".."] }
+          },
+          "requests_per_second": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+          "vocabulary": { "$ref": "#/components/schemas/Vocabulary" }
+        }
+      },
+      "Vocabulary": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Accepted app identifiers. Register the release, platform, and SDK version actually sent by the client.",
+        "properties": {
+          "releases": { "$ref": "#/components/schemas/Labels" },
+          "platforms": { "$ref": "#/components/schemas/Labels" },
+          "sdk_versions": { "$ref": "#/components/schemas/Labels" },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/components/schemas/Labels" }
+            }
+          },
+          "error_context": {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/components/schemas/Labels" }
+          },
+          "metrics": { "$ref": "#/components/schemas/Labels" },
+          "spans": { "$ref": "#/components/schemas/Labels" }
+        }
+      },
+      "Labels": {
+        "type": "array",
+        "items": { "type": "string" },
+        "uniqueItems": true
+      }
+    }
+  }
+}

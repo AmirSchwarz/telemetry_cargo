@@ -1,3 +1,4 @@
+use crate::credentials::CredentialManager;
 use crate::disk;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Deserialize;
@@ -5,7 +6,7 @@ use server_errors::{sqlite, DomainError, Fingerprint, Observation, Severity};
 use server_storage::{
     Journal, PendingRecord, QuotaPressure, RetentionRule, SealError, SealLimits, Signal,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -31,6 +32,7 @@ const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const SEAL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const BACKLOG_DELAY: Duration = Duration::from_millis(5);
 
+#[derive(Clone)]
 pub struct ArchiveRetention {
     pub app_id: String,
     pub default_age: Option<Duration>,
@@ -61,6 +63,16 @@ pub struct Worker {
     operational_alerts: Option<OperationalAlerts>,
     compaction_enabled: bool,
     last_compaction: Option<Instant>,
+    live_apps: Option<LiveAppDefaults>,
+}
+
+struct LiveAppDefaults {
+    credentials: CredentialManager,
+    starting_apps: usize,
+    seen: BTreeSet<String>,
+    archive: Option<ArchiveRetention>,
+    fingerprints: Option<Duration>,
+    checked: Option<Instant>,
 }
 
 impl Worker {
@@ -96,6 +108,7 @@ impl Worker {
             operational_alerts: None,
             compaction_enabled: false,
             last_compaction: None,
+            live_apps: None,
         })
     }
 
@@ -128,6 +141,60 @@ impl Worker {
 
     pub fn set_archive_retention(&mut self, policies: Vec<ArchiveRetention>) {
         self.archive_retention = policies;
+    }
+
+    pub fn set_live_app_defaults(
+        &mut self,
+        credentials: CredentialManager,
+        starting_apps: usize,
+        archive: Option<ArchiveRetention>,
+        fingerprints: Option<Duration>,
+    ) {
+        self.live_apps = Some(LiveAppDefaults {
+            credentials,
+            starting_apps,
+            seen: BTreeSet::new(),
+            archive,
+            fingerprints,
+            checked: None,
+        });
+    }
+
+    fn refresh_live_apps(&mut self) {
+        let Some(defaults) = &mut self.live_apps else {
+            return;
+        };
+        if defaults
+            .checked
+            .is_some_and(|checked| checked.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        let Ok(current) = defaults.credentials.live_managed_app_ids() else {
+            return;
+        };
+        defaults.checked = Some(Instant::now());
+        for id in current {
+            if !defaults.seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(policy) = &defaults.archive {
+                self.archive_retention.push(ArchiveRetention {
+                    app_id: id.clone(),
+                    ..policy.clone()
+                });
+                self.last_retention = None;
+            }
+            if let Some(age) = defaults.fingerprints {
+                self.error_retention.push((id.clone(), age));
+                self.last_error_retention = None;
+            }
+            if let Some((apps, _)) = &mut self.heartbeat {
+                apps.push(id);
+            }
+        }
+        let count = defaults.starting_apps + defaults.seen.len();
+        self.set_fleet_size(count);
     }
 
     pub fn set_error_retention(&mut self, app_id: String, max_age: Duration) {
@@ -199,6 +266,7 @@ impl Worker {
     }
 
     pub fn tick(&mut self) -> Result<bool, WorkerError> {
+        self.refresh_live_apps();
         // An already-retired file can release disk space during pressure.
         let more_retention = match self.apply_retention() {
             Ok(more) => more,
@@ -832,6 +900,69 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn live_app_inherits_archive_error_and_heartbeat_policies_once() {
+        let fixture = TestDirectory::new();
+        let database = fixture.0.join("journal.sqlite");
+        let limits = JournalLimits {
+            max_rows: 16,
+            max_bytes: 4096,
+        };
+        let journal = Journal::open(&database, limits).unwrap();
+        let credentials =
+            CredentialManager::open(&database, vec!["static.app".into()], vec![]).unwrap();
+        let mut worker = Worker::new(journal, &database, fixture.0.join("archive")).unwrap();
+        let age = Duration::from_secs(86_400);
+        worker.set_heartbeat(
+            vec!["static.app".into()],
+            sqlite::HeartbeatPolicy::new(1_000).unwrap(),
+        );
+        worker.set_live_app_defaults(
+            credentials.clone(),
+            1,
+            Some(ArchiveRetention {
+                app_id: String::new(),
+                default_age: Some(age),
+                category_ages: BTreeMap::new(),
+                archive_quota: None,
+                category_quotas: BTreeMap::new(),
+            }),
+            Some(age),
+        );
+        let (token, hash) = crate::machine_auth::generate_token().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let grant = crate::machine_auth::AdminApiKey::parse(&hash)
+            .unwrap()
+            .authorize(&headers)
+            .unwrap();
+        credentials
+            .register_app(
+                &grant,
+                crate::apps::ManagedAppConfig {
+                    id: "live.app".into(),
+                    vocabulary: serde_json::json!({}),
+                    requests_per_second: None,
+                },
+            )
+            .unwrap();
+
+        worker.refresh_live_apps();
+        worker.live_apps.as_mut().unwrap().checked = None;
+        worker.refresh_live_apps();
+        assert_eq!(worker.archive_retention.len(), 1);
+        assert_eq!(worker.archive_retention[0].app_id, "live.app");
+        assert_eq!(worker.archive_retention[0].default_age, Some(age));
+        assert_eq!(worker.error_retention, [("live.app".into(), age)]);
+        assert_eq!(
+            worker.heartbeat.as_ref().unwrap().0,
+            ["static.app", "live.app"]
+        );
     }
 
     #[test]

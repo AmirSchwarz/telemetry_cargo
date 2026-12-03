@@ -89,8 +89,8 @@ async fn list(
         "<form method=\"post\" action=\"/admin/tokens/issue\">\
          <label>Application <select name=\"app_id\">",
     );
-    for app_id in context.credentials.app_ids() {
-        let app_id = escape(app_id);
+    for app_id in context.credentials.app_ids().map_err(status_for)? {
+        let app_id = escape(&app_id);
         write!(html, "<option value=\"{app_id}\">{app_id}</option>")
             .expect("writing to a String cannot fail");
     }
@@ -232,7 +232,9 @@ fn status_for(error: CredentialError) -> StatusCode {
         CredentialError::Busy | CredentialError::Store | CredentialError::InvalidConfiguration => {
             StatusCode::SERVICE_UNAVAILABLE
         }
-        CredentialError::Capacity | CredentialError::DigestConflict => StatusCode::CONFLICT,
+        CredentialError::Capacity
+        | CredentialError::DigestConflict
+        | CredentialError::AppExists => StatusCode::CONFLICT,
         CredentialError::UnknownApp | CredentialError::UnknownToken => StatusCode::NOT_FOUND,
         CredentialError::Unauthenticated => StatusCode::UNAUTHORIZED,
         CredentialError::InvalidCsrf => StatusCode::FORBIDDEN,
