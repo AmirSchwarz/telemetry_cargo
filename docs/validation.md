@@ -167,3 +167,32 @@ Docker Desktop engine 28.5.1 completed both checks after restart.
 | `bash scripts/check-otlp-collector.sh` | `otel/opentelemetry-collector-contrib:0.165.0` accepted eight logs, two metric points, and one span from the C ABI SDK. The file exporter output passed the consent, redaction, and signal assertions. Receipt at `target/otlp-collector/run.lQqzas84/telemetry.json`. |
 | `docker build -f deployment/docker/Dockerfile -t telemetry-server:codex-smoke .` | Locked release server and CLI built successfully. Local image ID `sha256:d63c92d393a9edeb84a966999fede376b04e175cbd98c2bcbf3e7240f2f038ce`. |
 | `python3 tests/docker_server_conformance.py --image telemetry-server:codex-smoke` | The image ran as UID 65532 with a read-only root filesystem, a private data volume, and networking disabled apart from container loopback. It acknowledged one record per OTLP signal, denied archive access to the ingestion credential, and recovered all three records after restart. The bundled CLI downloaded and verified all three Parquet files. The test removed its container and volume. Receipt at `target/completion-docker-conformance.log`. |
+
+## Multi-app HTTPS ingestion and download
+
+`python3 tests/docker_multitenant_conformance.py target/production-release-2da9f55a1756 --output target/multitenant-conformance-2da9f55-verified`
+passed against the source-bound Docker release. The test requires the
+native FFI build, `telemetry-analysis`, and `TELEMETRY_DUCKDB_PYTHON` pointing
+to Python with DuckDB available.
+
+Six independent native SDK sessions generated synthetic OTLP for two apps.
+The test submitted both apps' traffic concurrently using plain JSON and
+gzip over loopback HTTPS. Each app downloaded 39 records in five Parquet
+files, covering 30 logs, six signed metric points, and three spans.
+Per-app CSV, JSONL, and Parquet exports each contained all 39 rows and
+exactly 18 rows after filtering to diagnostics.
+
+Archive verification covered INFO, WARN, ERROR, CRITICAL, and FATAL,
+consented workflow linkage, and redaction. SDK TRACE and DEBUG counters
+remained local. The server rejected unregistered vocabulary, denied
+cross-app ingestion and reads, and kept ingestion-only and analysis-only
+credentials separate. Replaying a log batch left counts unchanged.
+HTTPS file bodies matched the CLI's checksum-verified downloads. Byte
+ranges, ETags, and incremental sync were also verified. After SQLite
+integrity checks and restore into a fresh Docker volume, each app again
+downloaded five byte-identical Parquet files.
+
+The local receipt at `target/multitenant-conformance-2da9f55-verified/receipt.json`
+records the per-app results. The locked server suite with optional
+Protobuf passed 30 tests, and its separate synthetic HTTPS alert-delivery
+test passed.
