@@ -1,5 +1,8 @@
 mod admin_api;
+mod admin_apps;
 mod admin_errors;
+mod admin_events;
+mod admin_ui;
 mod admin_views;
 mod alert_policy;
 mod apps;
@@ -269,8 +272,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     check_private_directory(&archive_path)?;
     let journal = Journal::open(&journal_path, limits)?;
     applications.extend(CredentialManager::load_managed(&journal_path)?);
-    if applications.is_empty() && api_key.is_none() {
-        return Err("configure an application or enable the admin API to register one".into());
+    let browser_admin_enabled =
+        env::var_os("TELEMETRY_ENABLE_ADMIN").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let live_provisioning = browser_admin_enabled || api_key.is_some();
+    if applications.is_empty() && !live_provisioning {
+        return Err("configure an application or enable browser or REST administration".into());
     }
     let mut ingestion = Vec::new();
     let mut seeds = Vec::new();
@@ -349,7 +355,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         return Err("quota eviction requires TELEMETRY_DISK_QUOTA_BYTES".into());
     }
     worker.enable_quota_eviction(quota_eviction);
-    let inherited_archive = if api_key.is_some() {
+    let inherited_archive = if live_provisioning {
         archive_retention(&retention_config, "", global_archive_age)?
     } else {
         None
@@ -367,12 +373,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             u32::try_from(threshold.get())?,
         )?));
     }
-    if let Some(timeout) = optional_limit("TELEMETRY_HEARTBEAT_TIMEOUT_MS")? {
-        worker.set_heartbeat(
-            app_ids.clone(),
-            server_errors::sqlite::HeartbeatPolicy::new(timeout.get())?,
-        );
-    }
     let failure_threshold = optional_limit("TELEMETRY_INGESTION_ALERTS_PER_MINUTE")?;
     let failed_requests = match env::var("TELEMETRY_OPERATIONAL_ALERT_APP") {
         Ok(app_id) if app_ids.contains(&app_id) => {
@@ -389,7 +389,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = bind_listener("TELEMETRY_BIND", ingestion_address).await?;
     let credentials = CredentialManager::open(&journal_path, app_ids.clone(), seeds)?;
-    if api_key.is_some() {
+    if let Some(timeout) = optional_limit("TELEMETRY_HEARTBEAT_TIMEOUT_MS")? {
+        worker.set_heartbeat(
+            credentials.app_ids()?,
+            server_errors::sqlite::HeartbeatPolicy::new(timeout.get())?,
+        );
+    }
+    if live_provisioning {
         worker.set_live_app_defaults(
             credentials.clone(),
             app_ids.len(),
@@ -400,34 +406,46 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let read_api = read_api::ReadApi::new(
         credentials.clone(),
         Journal::open(&journal_path, limits)?,
-        archive_path,
+        archive_path.clone(),
         journal_path.clone(),
         retention_enabled || compaction_enabled,
     )
     .with_remote_settings(remote_settings);
-    let mut admin =
-        if env::var_os("TELEMETRY_ENABLE_ADMIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            let totp = env::var_os("TELEMETRY_ADMIN_TOTP_FILE")
-                .map(|_| read_config_file("TELEMETRY_ADMIN_TOTP_FILE", 256))
-                .transpose()?;
-            let admin = server_admin::Admin::open_with_totp(&journal_path, totp.as_deref())?;
-            Some(
-                server_admin::routes(admin.clone())
-                    .merge(admin_errors::routes(
-                        admin.clone(),
-                        journal_path.clone(),
-                        credentials.clone(),
-                    ))
-                    .merge(admin_views::routes(
-                        admin.clone(),
-                        journal_path.clone(),
-                        credentials.clone(),
-                    ))
-                    .merge(token_admin::routes(admin, credentials.clone())),
-            )
-        } else {
-            None
-        };
+    let mut admin = if browser_admin_enabled {
+        let totp = env::var_os("TELEMETRY_ADMIN_TOTP_FILE")
+            .map(|_| read_config_file("TELEMETRY_ADMIN_TOTP_FILE", 256))
+            .transpose()?;
+        let admin = server_admin::Admin::open_with_totp(&journal_path, totp.as_deref())?;
+        Some(
+            server_admin::routes_with_landing(admin.clone(), Some("/admin/applications"))
+                .merge(admin_ui::routes())
+                .merge(admin_apps::routes(
+                    admin.clone(),
+                    journal_path.clone(),
+                    credentials.clone(),
+                ))
+                .merge(admin_events::routes(
+                    admin.clone(),
+                    journal_path.clone(),
+                    archive_path.clone(),
+                    credentials.clone(),
+                ))
+                .merge(admin_errors::routes(
+                    admin.clone(),
+                    journal_path.clone(),
+                    archive_path,
+                    credentials.clone(),
+                ))
+                .merge(admin_views::routes(
+                    admin.clone(),
+                    journal_path.clone(),
+                    credentials.clone(),
+                ))
+                .merge(token_admin::routes(admin, credentials.clone())),
+        )
+    } else {
+        None
+    };
     if let Some(key) = api_key {
         admin = Some(
             admin

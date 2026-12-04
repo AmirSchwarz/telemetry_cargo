@@ -4,7 +4,7 @@ mod browser;
 mod credentials;
 mod totp;
 
-pub use browser::routes;
+pub use browser::{routes, routes_with_landing};
 pub use credentials::{bootstrap_generated, bootstrap_password, Session};
 use credentials::{digest, verify_password, Secret};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};

@@ -1,8 +1,9 @@
+use crate::admin_ui::{self, escape, page_start, url_encode, Section, PAGE_END};
 use crate::credentials::CredentialManager;
 use crate::read_api::format_fingerprint;
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
     Router,
@@ -19,10 +20,6 @@ const DIMENSION_GROUP_LIMIT: usize = 512;
 const DIMENSION_ROW_LIMIT: usize = 50;
 const ALERT_PAGE_SIZE: usize = 50;
 const RECENT_ARCHIVE_LIMIT: usize = 25;
-const EVENT_PAGE_SIZE: usize = 50;
-
-const STYLES: &str = "body{margin:0;background:#f4f6fb;color:#172131;font:1rem/1.5 system-ui}main{max-width:76rem;margin:auto;padding:2rem 1rem}nav{display:flex;gap:.8rem;flex-wrap:wrap;border-bottom:1px solid #cdd5e4;padding-bottom:.8rem}nav [aria-current=page]{font-weight:700;color:#172131}a{color:#233f86}h1{margin-bottom:.4rem}form{margin:.5rem 0 1.5rem}select,button{padding:.35rem .65rem;font:inherit}section{margin:1.75rem 0}.scroll{overflow-x:auto;background:white;border:1px solid #cdd5e4;border-radius:.5rem}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:.65rem .8rem;border-bottom:1px solid #e6eaf2}tr:last-child td{border-bottom:0}th{background:#edf1f8}dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.75rem}dl div{padding:.8rem;background:#fff;border:1px solid #cdd5e4;border-radius:.5rem}dt{font-weight:600}dd{margin:0;font-size:1.15rem;font-variant-numeric:tabular-nums}code{white-space:nowrap}";
-
 struct AdminViews {
     admin: Admin,
     database: PathBuf,
@@ -32,9 +29,7 @@ struct AdminViews {
 
 pub fn routes(admin: Admin, database: PathBuf, credentials: CredentialManager) -> Router {
     Router::new()
-        .route("/admin/applications", get(show))
         .route("/admin/alerts", get(show))
-        .route("/admin/events", get(show))
         .route("/admin/storage", get(show))
         .with_state(Arc::new(AdminViews {
             admin,
@@ -42,55 +37,7 @@ pub fn routes(admin: Admin, database: PathBuf, credentials: CredentialManager) -
             credentials,
             work: Arc::new(Semaphore::new(4)),
         }))
-        .layer(axum::middleware::map_response(security_headers))
-}
-
-async fn security_headers(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'",
-        ),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    response
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum View {
-    Applications,
-    Alerts,
-    Events,
-    Storage,
-}
-
-impl View {
-    fn path(self) -> &'static str {
-        match self {
-            Self::Applications => "/admin/applications",
-            Self::Alerts => "/admin/alerts",
-            Self::Events => "/admin/events",
-            Self::Storage => "/admin/storage",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Applications => "Applications",
-            Self::Alerts => "Alert delivery",
-            Self::Events => "Recent events",
-            Self::Storage => "Storage",
-        }
-    }
+        .layer(axum::middleware::map_response(admin_ui::security_headers))
 }
 
 #[derive(Deserialize)]
@@ -98,35 +45,6 @@ struct Page {
     app: Option<String>,
     #[serde(default)]
     after_id: i64,
-    before_id: Option<i64>,
-    signal: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum EventSignal {
-    Logs,
-    Metrics,
-    Traces,
-}
-
-impl EventSignal {
-    fn parse(value: Option<&str>) -> Result<Option<Self>, StatusCode> {
-        match value {
-            None | Some("") => Ok(None),
-            Some("logs") => Ok(Some(Self::Logs)),
-            Some("metrics") => Ok(Some(Self::Metrics)),
-            Some("traces") => Ok(Some(Self::Traces)),
-            _ => Err(StatusCode::BAD_REQUEST),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Logs => "logs",
-            Self::Metrics => "metrics",
-            Self::Traces => "traces",
-        }
-    }
 }
 
 async fn show(
@@ -144,19 +62,19 @@ async fn show(
     {
         return Ok(Redirect::to("/admin/login").into_response());
     }
-    let view = match uri.path() {
-        "/admin/applications" => View::Applications,
-        "/admin/alerts" => View::Alerts,
-        "/admin/events" => View::Events,
-        "/admin/storage" => View::Storage,
-        _ => return Err(StatusCode::NOT_FOUND),
+    let (section, title) = if uri.path() == "/admin/alerts" {
+        (Section::Alerts, "Alert delivery")
+    } else {
+        (Section::Storage, "Storage")
     };
-    let app_ids = context.credentials.app_ids().map_err(unavailable)?;
-    let app = scope(&app_ids, page.app.as_deref())?.to_owned();
-    if page.after_id < 0 || page.before_id.is_some_and(|id| id <= 0) {
+    let app_ids = context
+        .credentials
+        .portal_app_ids(page.app.as_deref())
+        .map_err(unavailable)?;
+    let app = scope(&app_ids, page.app.as_deref())?.map(str::to_owned);
+    if page.after_id < 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let signal = EventSignal::parse(page.signal.as_deref())?;
     let slot = context
         .work
         .clone()
@@ -171,14 +89,18 @@ async fn show(
             .busy_timeout(Duration::from_secs(2))
             .map_err(unavailable)?;
         let snapshot = connection.transaction().map_err(unavailable)?;
-        let mut html = page_start(view, &app, &app_ids);
-        match view {
-            View::Applications => applications(&snapshot, &app, &mut html)?,
-            View::Alerts => alerts(&snapshot, &app, page.after_id, &mut html)?,
-            View::Events => recent_events(&snapshot, &app, page.before_id, signal, &mut html)?,
-            View::Storage => storage(&snapshot, &app, &mut html)?,
-        }
-        html.push_str("</main></body></html>");
+        let mut html = page_start(title, section, app.as_deref(), &app_ids, &[]);
+        let result = match (section, app.as_deref()) {
+            (Section::Alerts, Some(app)) => alerts(&snapshot, app, page.after_id, &mut html),
+            (Section::Storage, Some(app)) => storage(&snapshot, app, &mut html),
+            (_, None) => {
+                html.push_str("<p class=\"empty\">Create an app to see its telemetry. <a href=\"/admin/applications\">Go to Apps</a></p>");
+                Ok(())
+            }
+            _ => unreachable!(),
+        };
+        result?;
+        html.push_str(PAGE_END);
         Ok::<_, StatusCode>(html)
     })
     .await
@@ -186,57 +108,18 @@ async fn show(
     Ok(Html(html).into_response())
 }
 
-fn scope<'a>(app_ids: &'a [String], requested: Option<&str>) -> Result<&'a str, StatusCode> {
-    match requested {
-        Some(id) => app_ids.iter().find(|app| app.as_str() == id),
-        None => app_ids.first(),
+fn scope<'a>(
+    app_ids: &'a [String],
+    requested: Option<&str>,
+) -> Result<Option<&'a str>, StatusCode> {
+    if let Some(id) = requested {
+        return app_ids
+            .iter()
+            .find(|app| app.as_str() == id)
+            .map(|app| Some(app.as_str()))
+            .ok_or(StatusCode::NOT_FOUND);
     }
-    .map(String::as_str)
-    .ok_or(StatusCode::NOT_FOUND)
-}
-
-fn page_start(view: View, app: &str, app_ids: &[String]) -> String {
-    let title = view.title();
-    let app = escape(app);
-    let mut html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style>{STYLES}</style></head><body><main><nav aria-label=\"Administration\"><a href=\"/admin\">Administration</a>"
-    );
-    for (path, label) in [
-        (View::Applications.path(), "Applications"),
-        ("/admin/errors", "Error inbox"),
-        (View::Alerts.path(), "Alerts"),
-        (View::Events.path(), "Events"),
-        (View::Storage.path(), "Storage"),
-        ("/admin/tokens", "Tokens"),
-    ] {
-        let current = if view.path() == path {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
-        write!(html, "<a href=\"{path}?app={app}\"{current}>{label}</a>").unwrap();
-    }
-    write!(html, "</nav><h1>{title}</h1>").unwrap();
-    if app_ids.len() > 1 {
-        write!(
-            html,
-            "<form action=\"{}\" method=\"get\"><label for=\"app\">Application </label><select name=\"app\" id=\"app\">",
-            view.path()
-        ).unwrap();
-        for candidate in app_ids {
-            let candidate = escape(candidate);
-            let selected = if candidate == app { " selected" } else { "" };
-            write!(
-                html,
-                "<option value=\"{candidate}\"{selected}>{candidate}</option>"
-            )
-            .unwrap();
-        }
-        html.push_str("</select> <button type=\"submit\">View</button></form>");
-    } else {
-        write!(html, "<p>Application <strong>{app}</strong></p>").unwrap();
-    }
-    html
+    Ok(app_ids.first().map(String::as_str))
 }
 
 struct SignalCount {
@@ -288,7 +171,11 @@ fn catalog_cards(html: &mut String, groups: &[SignalCount]) {
     }
 }
 
-fn applications(connection: &Connection, app: &str, html: &mut String) -> Result<(), StatusCode> {
+pub(crate) fn application_summary(
+    connection: &Connection,
+    app: &str,
+    html: &mut String,
+) -> Result<(), StatusCode> {
     let groups = catalog_summary(connection, app).map_err(unavailable)?;
     catalog_cards(html, &groups);
     if !groups.is_empty() {
@@ -369,7 +256,7 @@ fn alerts(
         return Ok(());
     }
 
-    html.push_str("<div class=\"scroll\"><table><thead><tr><th>Receipt</th><th>Rule</th><th>Status</th><th>Grouped</th><th>Attempts</th><th>Observed</th><th>Completed</th><th>Fingerprint</th></tr></thead><tbody>");
+    html.push_str("<div class=\"scroll\"><table><thead><tr><th class=\"mobile-hide\">Receipt</th><th>Rule</th><th>Status</th><th class=\"mobile-hide\">Grouped</th><th class=\"mobile-hide\">Attempts</th><th>Observed</th><th class=\"mobile-hide\">Completed</th></tr></thead><tbody>");
     for receipt in receipts.iter().take(ALERT_PAGE_SIZE) {
         let time = utc(connection, receipt.observed_at_unix_ms).map_err(unavailable)?;
         let terminal = receipt
@@ -382,11 +269,31 @@ fn alerts(
             (_, 0) => "—".to_owned(),
             (_, count) => format!("{count} additional"),
         };
+        let fingerprint = format_fingerprint(receipt.fingerprint);
+        let has_report = connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM error_groups WHERE app_id = ?1 AND fingerprint = ?2)",
+            )
+            .and_then(|mut query| {
+                query.query_row(params![app, receipt.fingerprint.as_bytes()], |row| {
+                    row.get::<_, bool>(0)
+                })
+            })
+            .map_err(unavailable)?;
+        let rule = rule_name(receipt.rule);
+        let rule = if has_report {
+            format!(
+                "<a href=\"/admin/errors/{fingerprint}?app={}\">{rule}</a>",
+                url_encode(app)
+            )
+        } else {
+            rule.to_owned()
+        };
         write!(
             html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{grouped}</td><td>{}</td><td>{time}</td><td>{}</td><td><code>{}</code></td></tr>",
-            receipt.id, rule_name(receipt.rule), status_name(receipt.status), receipt.attempts,
-            terminal.as_deref().unwrap_or("—"), format_fingerprint(receipt.fingerprint),
+            "<tr><td class=\"mobile-hide\">{}</td><td>{rule}</td><td><span class=\"badge {}\">{}</span></td><td class=\"mobile-hide\">{grouped}</td><td class=\"num mobile-hide\">{}</td><td>{time}</td><td class=\"mobile-hide\">{}</td></tr>",
+            receipt.id, status_class(receipt.status), status_name(receipt.status), receipt.attempts,
+            terminal.as_deref().unwrap_or("—"),
         ).unwrap();
     }
     html.push_str("</tbody></table></div>");
@@ -395,95 +302,9 @@ fn alerts(
         write!(
             html,
             "<p><a href=\"/admin/alerts?app={}&amp;after_id={cursor}\">Next page</a></p>",
-            escape(app)
+            url_encode(app)
         )
         .unwrap();
-    }
-    Ok(())
-}
-
-fn recent_events(
-    connection: &Connection,
-    app: &str,
-    before_id: Option<i64>,
-    signal: Option<EventSignal>,
-    html: &mut String,
-) -> Result<(), StatusCode> {
-    let app_html = escape(app);
-    write!(html, "<form method=\"get\"><input type=\"hidden\" name=\"app\" value=\"{app_html}\"><label for=\"signal\">Signal </label><select name=\"signal\" id=\"signal\">")
-        .unwrap();
-    for candidate in [
-        None,
-        Some(EventSignal::Logs),
-        Some(EventSignal::Metrics),
-        Some(EventSignal::Traces),
-    ] {
-        let label = candidate.map_or("", EventSignal::label);
-        let selected = if candidate == signal { " selected" } else { "" };
-        let name = candidate.map_or("All signals", EventSignal::label);
-        write!(html, "<option value=\"{label}\"{selected}>{name}</option>").unwrap();
-    }
-    html.push_str("</select> <button type=\"submit\">Filter</button></form><p>This page shows metadata from the latest journal records before they move to Parquet.</p>");
-    let mut query = connection
-        .prepare(
-            "WITH recent AS (
-                SELECT sequence, signal, received_at_unix_ms FROM ingestion_journal
-                WHERE app_id = ?1 AND archive_file_id IS NULL AND sequence < ?2
-                AND (?3 IS NULL OR signal = ?3)
-                ORDER BY sequence DESC LIMIT ?4
-             )
-             SELECT recent.sequence, recent.signal, recent.received_at_unix_ms,
-                    json_extract(journal.payload, '$.category'),
-                    json_extract(journal.payload, '$.event_type'),
-                    json_extract(journal.payload, '$.app_version')
-             FROM recent JOIN ingestion_journal AS journal USING (sequence)
-             ORDER BY recent.sequence DESC",
-        )
-        .map_err(unavailable)?;
-    let records = query
-        .query_map(
-            params![
-                app,
-                before_id.unwrap_or(i64::MAX),
-                signal.map(EventSignal::label),
-                EVENT_PAGE_SIZE + 1,
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            },
-        )
-        .map_err(unavailable)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unavailable)?;
-    if records.is_empty() {
-        html.push_str("<p>No matching recent events.</p>");
-        return Ok(());
-    }
-    html.push_str("<div class=\"scroll\"><table><thead><tr><th>Sequence</th><th>Signal</th><th>Category</th><th>Event</th><th>Release</th><th>Received</th></tr></thead><tbody>");
-    for (id, signal, received, category, event, release) in records.iter().take(EVENT_PAGE_SIZE) {
-        let received = utc(connection, *received).map_err(unavailable)?;
-        write!(
-            html,
-            "<tr><td>{id}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{received}</td></tr>",
-            escape(signal),
-            escape(category.as_deref().unwrap_or("—")),
-            escape(event.as_deref().unwrap_or("—")),
-            escape(release.as_deref().unwrap_or("—")),
-        )
-        .unwrap();
-    }
-    html.push_str("</tbody></table></div>");
-    if records.len() > EVENT_PAGE_SIZE {
-        let next = records[EVENT_PAGE_SIZE - 1].0;
-        let signal = signal.map_or("", EventSignal::label);
-        write!(html, "<p><a href=\"/admin/events?app={app_html}&amp;signal={signal}&amp;before_id={next}\">Older events</a></p>").unwrap();
     }
     Ok(())
 }
@@ -571,6 +392,15 @@ fn rule_name(rule: sqlite::NotificationRule) -> &'static str {
     }
 }
 
+fn status_class(status: sqlite::NotificationStatus) -> &'static str {
+    match status {
+        sqlite::NotificationStatus::Failed => "critical",
+        sqlite::NotificationStatus::Pending | sqlite::NotificationStatus::Retrying => "warning",
+        sqlite::NotificationStatus::Sent => "success",
+        sqlite::NotificationStatus::Grouped => "",
+    }
+}
+
 fn status_name(status: sqlite::NotificationStatus) -> &'static str {
     match status {
         sqlite::NotificationStatus::Pending => "Pending",
@@ -579,21 +409,6 @@ fn status_name(status: sqlite::NotificationStatus) -> &'static str {
         sqlite::NotificationStatus::Failed => "Failed",
         sqlite::NotificationStatus::Grouped => "Grouped",
     }
-}
-
-fn escape(value: &str) -> String {
-    let mut escaped = String::new();
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }
 
 fn size(bytes: u64) -> String {
@@ -653,7 +468,7 @@ mod tests {
         tx.commit().unwrap();
 
         let mut application_page = String::new();
-        applications(&connection, "sample", &mut application_page).unwrap();
+        application_summary(&connection, "sample", &mut application_page).unwrap();
         assert!(application_page.contains("<dt>Published records</dt><dd>5</dd>"));
         assert!(application_page.contains("1.2.3+test</td><td>linux</td><td>1"));
         assert!(!application_page.contains("traces"));
@@ -665,42 +480,6 @@ mod tests {
         assert!(!storage_page.contains("<retained>"));
         assert!(!storage_page.contains("outside"));
         assert!(!storage_page.contains("retired"));
-    }
-
-    #[test]
-    fn event_inspection_filters_metadata_without_returning_other_apps_or_raw_fields() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            r#"CREATE TABLE ingestion_journal (
-               sequence INTEGER PRIMARY KEY, app_id TEXT, signal TEXT,
-               received_at_unix_ms INTEGER, payload TEXT, archive_file_id INTEGER);
-               INSERT INTO ingestion_journal VALUES
-               (1, 'sample', 'logs', 100, '{"category":"diagnostics","event_type":"safe<event","app_version":"1.0","message":"private payload"}', NULL),
-               (2, 'other', 'logs', 100, '{"event_type":"foreign event"}', NULL),
-               (3, 'sample', 'metrics', 100, '{"event_type":"metric.increment"}', NULL),
-               (4, 'sample', 'logs', 100, '', 1);
-               WITH RECURSIVE recent(sequence) AS (
-                   VALUES (5) UNION ALL SELECT sequence + 1 FROM recent WHERE sequence < 2200
-               )
-               INSERT INTO ingestion_journal
-               SELECT sequence, 'other', 'logs', 101, '{"event_type":"foreign event"}', NULL
-               FROM recent;"#,
-        ).unwrap();
-        let mut html = String::new();
-        recent_events(
-            &connection,
-            "sample",
-            None,
-            Some(EventSignal::Logs),
-            &mut html,
-        )
-        .unwrap();
-        assert!(html.contains("safe&lt;event"));
-        assert!(html.contains("diagnostics"));
-        assert!(!html.contains("private payload"));
-        assert!(!html.contains("foreign event"));
-        assert!(!html.contains("metric.increment"));
-        assert!(EventSignal::parse(Some("")).unwrap().is_none());
     }
 
     #[test]
@@ -721,12 +500,12 @@ mod tests {
 
         let mut page = String::new();
         alerts(&connection, "sample", 0, &mut page).unwrap();
-        assert_eq!(page.matches("<td>New error</td>").count(), 50);
+        assert_eq!(page.matches(">New error</a>").count(), 50);
         assert!(page.contains("after_id=50"));
         assert!(!page.contains(&format_fingerprint(other)));
         page.clear();
         alerts(&connection, "sample", 50, &mut page).unwrap();
-        assert_eq!(page.matches("<td>New error</td>").count(), 1);
+        assert_eq!(page.matches(">New error</a>").count(), 1);
         assert!(!page.contains("after_id="));
         assert_eq!(
             scope(&["sample".into()], Some("other")),

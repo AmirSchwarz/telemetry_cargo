@@ -124,3 +124,22 @@ CREATE INDEX IF NOT EXISTS error_notifications_grouping_candidates
     ON error_notifications (app_id, fingerprint, rule, ready_at, id)
     WHERE attempts = 0 AND leased_until IS NULL AND delivered_at IS NULL
       AND failed_at IS NULL AND grouped_into IS NULL;
+
+CREATE TABLE IF NOT EXISTS error_report_details (
+    app_id TEXT NOT NULL,
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    code TEXT,
+    component TEXT,
+    sample_sequence INTEGER CHECK (sample_sequence > 0),
+    sample_received INTEGER CHECK (sample_received >= 0),
+    legacy_through INTEGER CHECK (legacy_through >= 0),
+    PRIMARY KEY (app_id, fingerprint)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS error_report_hours (
+    app_id TEXT NOT NULL,
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    hour_start INTEGER NOT NULL CHECK (hour_start >= 0),
+    occurrences INTEGER NOT NULL CHECK (occurrences > 0),
+    PRIMARY KEY (app_id, fingerprint, hour_start)
+) STRICT;

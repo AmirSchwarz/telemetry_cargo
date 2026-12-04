@@ -457,7 +457,13 @@ impl Worker {
         let transaction = self
             .operational
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut archived = transaction.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM service_archived_apps WHERE app_id = ?1)",
+        )?;
         for app_id in apps {
+            if archived.query_row([app_id], |row| row.get::<_, bool>(0))? {
+                continue;
+            }
             let pending: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ingestion_journal
                  WHERE app_id = ?1 AND processed = 0 AND archive_file_id IS NULL)",
@@ -468,6 +474,7 @@ impl Worker {
                 sqlite::tick_heartbeat(&transaction, app_id, now as u64, *policy)?;
             }
         }
+        drop(archived);
         transaction.commit()?;
         self.last_heartbeat_check = Some(Instant::now());
         Ok(())
@@ -745,13 +752,9 @@ fn process(
     let ("error", Some(code)) = (log.event_type, log.properties.code) else {
         return Ok(());
     };
-    let fingerprint = Fingerprint::v1(
-        row.app_id,
-        log.properties.component.unwrap_or("telemetry.legacy"),
-        code,
-        log.properties.grouping_key,
-    )
-    .map_err(|_| WorkerError::InvalidPayload)?;
+    let component = log.properties.component.unwrap_or("telemetry.legacy");
+    let fingerprint = Fingerprint::v1(row.app_id, component, code, log.properties.grouping_key)
+        .map_err(|_| WorkerError::InvalidPayload)?;
     let severity = match log.severity_number {
         17 => Severity::Error,
         21 => Severity::Critical,
@@ -774,13 +777,14 @@ fn process(
         .app_version
         .zip(log.platform)
         .and_then(|(release, platform)| sqlite::ErrorDimensions::new(release, platform).ok());
-    sqlite::apply_observation_with_details(
+    sqlite::apply_observation_with_identity(
         transaction,
         row.app_id,
         row.sequence,
         observation,
         dimensions,
         burst_policy,
+        sqlite::ErrorIdentity { code, component },
     )?;
     Ok(())
 }

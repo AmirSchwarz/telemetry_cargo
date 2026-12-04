@@ -1492,3 +1492,128 @@ fn cooldown_table_cap_keeps_urgent_delivery_and_queues_new_noisy_groups() {
         NotificationRule::CountBurst
     );
 }
+
+#[test]
+fn portal_reports_count_recent_receipts_without_alert_policy_and_keep_legacy_coverage() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    init(&mut connection);
+
+    let now = 40 * HOUR_MS;
+    let group = fingerprint(APP, "import.failed");
+    write(
+        &mut connection,
+        APP,
+        1,
+        observation(group, now, now, Severity::Error),
+    );
+    connection
+        .execute_batch("DROP TABLE error_report_hours; DROP TABLE error_report_details;")
+        .unwrap();
+    init(&mut connection);
+    let legacy = error_report(&connection, APP, group, now + HOUR_MS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.code, None);
+    assert_eq!(legacy.recent_count, None);
+    assert_eq!(legacy.summary.count, 1);
+
+    let identity = ErrorIdentity {
+        code: "import.failed",
+        component: "component",
+    };
+    let tx = connection.transaction().unwrap();
+    let receipt = now + 24 * HOUR_MS;
+    let current = observation(group, now, receipt, Severity::Critical);
+    assert!(matches!(
+        apply_observation_with_identity(&tx, APP, 2, current, None, None, identity).unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
+    assert_eq!(
+        apply_observation_with_identity(&tx, APP, 2, current, None, None, identity).unwrap(),
+        ApplyOutcome::Duplicate
+    );
+    let backfill = observation(group, now, receipt - HOUR_MS, Severity::Error);
+    apply_observation_with_identity(&tx, APP, 3, backfill, None, None, identity).unwrap();
+    tx.commit().unwrap();
+
+    let report = error_report(&connection, APP, group, receipt + HOUR_MS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.code.as_deref(), Some("import.failed"));
+    assert_eq!(report.component.as_deref(), Some("component"));
+    assert_eq!(report.recent_count, Some(2));
+    assert_eq!(report.summary.count, 3);
+    assert_eq!(report.sample_sequence, Some(2));
+    assert_eq!(report.sample_received, Some(receipt as i64));
+    assert!(
+        error_report(&connection, "another.app", group, receipt + HOUR_MS)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn portal_inbox_filters_by_app_status_severity_and_identity_and_pages_by_frequency() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    init(&mut connection);
+    let now = 50 * HOUR_MS;
+    let first = fingerprint(APP, "import.failed");
+    let second = fingerprint(APP, "export.failed");
+    let hidden = fingerprint(APP, "save.failed");
+    let foreign = fingerprint("other.app", "load.failed");
+    let tx = connection.transaction().unwrap();
+    for (sequence, app, group, code, received) in [
+        (1, APP, first, "import.failed", now),
+        (2, APP, first, "import.failed", now),
+        (3, APP, second, "export.failed", now + 100),
+        (4, APP, hidden, "save.failed", now + 200),
+        (5, "other.app", foreign, "load.failed", now + 300),
+    ] {
+        apply_observation_with_identity(
+            &tx,
+            app,
+            sequence,
+            observation(group, received, received, Severity::Critical),
+            None,
+            None,
+            ErrorIdentity {
+                code,
+                component: "component",
+            },
+        )
+        .unwrap();
+    }
+    apply_action(&tx, APP, hidden, Action::Resolve, now + 500).unwrap();
+    tx.commit().unwrap();
+
+    let mut filter = ReportFilter {
+        status: ReportStatus::Active,
+        severity: Some(Severity::Critical),
+        search: "FAILED",
+        sort_by_recent: true,
+        window_end: now + HOUR_MS,
+        after: None,
+    };
+    let reports = list_error_reports(&connection, APP, &filter, 1).unwrap();
+    assert_eq!(reports[0].summary.fingerprint, first);
+    filter.after = Some(ReportCursor {
+        fingerprint: first,
+        last_received: now,
+        recent_count: Some(2),
+    });
+    let reports = list_error_reports(&connection, APP, &filter, 5).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].summary.fingerprint, second);
+    filter.after = None;
+    filter.search = "import";
+    assert_eq!(
+        list_error_reports(&connection, APP, &filter, 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    filter.severity = Some(Severity::Error);
+    assert!(list_error_reports(&connection, APP, &filter, 5)
+        .unwrap()
+        .is_empty());
+}

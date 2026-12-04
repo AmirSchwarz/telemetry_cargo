@@ -5,12 +5,14 @@
 //! pages, indexes, WAL files, and free-disk reserves have separate budgets.
 
 mod archive;
+mod browse;
 mod processing;
 mod retention;
 
 pub use archive::{
     ArchiveLease, ArchiveLeaseAcquire, ArchiveLeaseRead, ArchivedFile, SealError, SealLimits,
 };
+pub use browse::{browse_retained, EventBrowse, EventPage, RetainedEvent};
 pub use processing::PendingRecord;
 pub use retention::{QuotaPressure, RetentionRule};
 
@@ -126,6 +128,7 @@ impl Journal {
         transaction.execute_batch(include_str!("journal.sql"))?;
         processing::initialize(&transaction)?;
         archive::initialize(&transaction)?;
+        browse::initialize(&transaction)?;
         retention::initialize(&transaction)?;
         transaction.commit()?;
         Ok(Self { connection, limits })

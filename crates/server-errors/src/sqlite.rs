@@ -10,6 +10,7 @@ mod details;
 mod heartbeat;
 mod operational;
 mod outbox;
+mod portal;
 
 use super::{
     validate_id, Action, Arrival, Change, DomainError, ErrorState, Fingerprint, Observation,
@@ -26,6 +27,10 @@ pub use outbox::{
     claim_notification, claim_notification_with_cooldown, complete_notification, fail_notification,
     list_notifications, retry_notification, Notification, NotificationCooldown,
     NotificationReceipt, NotificationRule, NotificationStatus,
+};
+pub use portal::{
+    apply_observation_with_identity, error_report, list_error_reports, ErrorIdentity, ErrorReport,
+    ReportCursor, ReportFilter, ReportStatus, HOUR_MS, REPORT_WINDOW_MS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::{error::Error, fmt};
@@ -165,15 +170,22 @@ pub fn apply_observation_with_details(
         };
     }
 
-    let (state, change) =
-        if let Some(summary) = summary(transaction, app_id, observation.fingerprint)? {
-            let mut state = ErrorState(summary);
-            let change = state.observe(observation)?;
-            (state, change)
-        } else {
-            ErrorState::first(observation)
-        };
+    let previous = summary(transaction, app_id, observation.fingerprint)?;
+    let (state, change) = if let Some(summary) = previous {
+        let mut state = ErrorState(summary);
+        let change = state.observe(observation)?;
+        (state, change)
+    } else {
+        ErrorState::first(observation)
+    };
     save(transaction, app_id, state.summary())?;
+    portal::record_hour(
+        transaction,
+        app_id,
+        observation,
+        previous.map(|summary| summary.last_received_at_unix_ms),
+        state.summary().last_received_at_unix_ms,
+    )?;
     if let Some(dimensions) = dimensions {
         details::record_dimensions(transaction, app_id, observation, dimensions)?;
     }
@@ -352,6 +364,11 @@ pub fn prune_expired_errors(
         .prepare_cached("DELETE FROM error_dimensions WHERE app_id = ?1 AND fingerprint = ?2")?;
     let mut delete_burst_windows = transaction
         .prepare_cached("DELETE FROM error_burst_windows WHERE app_id = ?1 AND fingerprint = ?2")?;
+    let mut delete_report = transaction.prepare_cached(
+        "DELETE FROM error_report_details WHERE app_id = ?1 AND fingerprint = ?2",
+    )?;
+    let mut delete_hours = transaction
+        .prepare_cached("DELETE FROM error_report_hours WHERE app_id = ?1 AND fingerprint = ?2")?;
     let mut delete_group = transaction
         .prepare_cached("DELETE FROM error_groups WHERE app_id = ?1 AND fingerprint = ?2")?;
     for fingerprint in &expired {
@@ -359,6 +376,8 @@ pub fn prune_expired_errors(
         delete_notices.execute(params![app_id, fingerprint])?;
         delete_dimensions.execute(params![app_id, fingerprint])?;
         delete_burst_windows.execute(params![app_id, fingerprint])?;
+        delete_report.execute(params![app_id, fingerprint])?;
+        delete_hours.execute(params![app_id, fingerprint])?;
         delete_group.execute(params![app_id, fingerprint])?;
     }
     transaction.execute(

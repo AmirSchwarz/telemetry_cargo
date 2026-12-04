@@ -38,9 +38,14 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS service_ingestion_history
     ON service_credentials(app_id, id)
     WHERE role = 'ingestion';
+    CREATE INDEX IF NOT EXISTS service_credential_history
+    ON service_credentials(app_id, id);
     CREATE TABLE IF NOT EXISTS service_managed_apps (
         id TEXT PRIMARY KEY NOT NULL,
         configuration TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS service_archived_apps (
+        app_id TEXT PRIMARY KEY NOT NULL REFERENCES service_managed_apps(id)
     ) STRICT;
 ";
 
@@ -126,8 +131,22 @@ struct Store {
 
 struct Generation {
     app_ids: BTreeSet<String>,
+    managed_ids: BTreeSet<String>,
+    archived_ids: BTreeSet<String>,
     new_apps: BTreeMap<String, Arc<IngestApp>>,
     tokens: HashMap<TokenDigest, ActiveCredential>,
+}
+
+enum AppUpdate<'a> {
+    None,
+    Register(Arc<IngestApp>),
+    Archive(&'a str),
+}
+
+pub struct AppInfo {
+    pub id: String,
+    pub managed: bool,
+    pub archived: bool,
 }
 
 struct ActiveCredential {
@@ -239,18 +258,28 @@ impl CredentialManager {
         }
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(SCHEMA)?;
-        {
+        let managed_ids = {
             // An enrollment can finish between reading startup configuration and
             // taking the process lock. Refuse a stale app set before reconciling keys.
             let mut statement = transaction.prepare("SELECT id FROM service_managed_apps")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                if !app_ids.contains(&id) {
-                    return Err(CredentialError::InvalidConfiguration);
-                }
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if !ids.is_subset(&app_ids) {
+                return Err(CredentialError::InvalidConfiguration);
             }
-        }
+            ids
+        };
+        let archived_ids = {
+            let mut statement = transaction.prepare("SELECT app_id FROM service_archived_apps")?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if !ids.is_subset(&managed_ids) {
+                return Err(CredentialError::InvalidConfiguration);
+            }
+            ids
+        };
         reconcile(&transaction, &app_ids, seeds)?;
         let tokens = snapshot(&transaction)?;
         transaction.commit()?;
@@ -259,6 +288,8 @@ impl CredentialManager {
                 database,
                 live: RwLock::new(Generation {
                     app_ids,
+                    managed_ids,
+                    archived_ids,
                     new_apps: BTreeMap::new(),
                     tokens,
                 }),
@@ -290,12 +321,38 @@ impl CredentialManager {
     }
 
     pub fn app_ids(&self) -> Result<Vec<String>, CredentialError> {
+        self.portal_app_ids(None)
+    }
+
+    pub fn portal_app_ids(&self, requested: Option<&str>) -> Result<Vec<String>, CredentialError> {
         let live = self
             .shared
             .live
             .try_read()
             .map_err(|_| CredentialError::Busy)?;
-        Ok(live.app_ids.iter().cloned().collect())
+        Ok(live
+            .app_ids
+            .iter()
+            .filter(|id| Some(id.as_str()) == requested || !live.archived_ids.contains(*id))
+            .cloned()
+            .collect())
+    }
+
+    pub fn app_directory(&self) -> Result<Vec<AppInfo>, CredentialError> {
+        let live = self
+            .shared
+            .live
+            .try_read()
+            .map_err(|_| CredentialError::Busy)?;
+        Ok(live
+            .app_ids
+            .iter()
+            .map(|id| AppInfo {
+                id: id.clone(),
+                managed: live.managed_ids.contains(id),
+                archived: live.archived_ids.contains(id),
+            })
+            .collect())
     }
 
     pub fn live_managed_app_ids(&self) -> Result<Vec<String>, CredentialError> {
@@ -333,6 +390,26 @@ impl CredentialManager {
         _grant: &AdminApiGrant,
         config: ManagedAppConfig,
     ) -> Result<IssuedCredential, CredentialError> {
+        self.register(|_| Ok(()), config)
+    }
+
+    pub fn register_browser_app(
+        &self,
+        session: &Session,
+        csrf: &str,
+        config: ManagedAppConfig,
+    ) -> Result<IssuedCredential, CredentialError> {
+        self.register(
+            |transaction| validate_admin(session, csrf, transaction),
+            config,
+        )
+    }
+
+    fn register(
+        &self,
+        authorize: impl FnOnce(&Transaction<'_>) -> Result<(), CredentialError>,
+        config: ManagedAppConfig,
+    ) -> Result<IssuedCredential, CredentialError> {
         let json =
             serde_json::to_string(&config).map_err(|_| CredentialError::InvalidConfiguration)?;
         if json.len() > MAX_MANAGED_APP_BYTES {
@@ -345,7 +422,7 @@ impl CredentialManager {
         let ingest =
             Arc::new(IngestApp::new(app.id, app.policy).with_request_rate(app.requests_per_second));
         self.mutate_generation(
-            |_| Ok(()),
+            authorize,
             |transaction| {
                 let used: usize = transaction.query_row(
                     "SELECT coalesce(sum(length(CAST(configuration AS BLOB))), 0) FROM service_managed_apps",
@@ -361,7 +438,32 @@ impl CredentialManager {
                 )?;
                 self.issue_in(transaction, &app_id, CredentialRole::Ingestion)
             },
-            Some(ingest),
+            AppUpdate::Register(ingest),
+        )
+    }
+
+    pub fn archive_browser_app(
+        &self,
+        session: &Session,
+        csrf: &str,
+        app_id: &str,
+    ) -> Result<(), CredentialError> {
+        self.mutate_generation(
+            |transaction| validate_admin(session, csrf, transaction),
+            |transaction| {
+                transaction.execute(
+                    "INSERT INTO service_archived_apps (app_id) VALUES (?1)
+                     ON CONFLICT(app_id) DO NOTHING",
+                    [app_id],
+                )?;
+                transaction.execute(
+                    "UPDATE service_credentials SET revoked = 1
+                     WHERE app_id = ?1 AND role = 'ingestion' AND revoked = 0",
+                    [app_id],
+                )?;
+                Ok(())
+            },
+            AppUpdate::Archive(app_id),
         )
     }
 
@@ -407,22 +509,37 @@ impl CredentialManager {
         after: i64,
     ) -> Result<CredentialPage, CredentialError> {
         self.require_app(app_id)?;
-        self.list_matching(after, Some(app_id))
+        self.list_matching(after, Some(app_id), true)
     }
 
+    #[cfg(test)]
     pub fn list(&self, after: i64) -> Result<CredentialPage, CredentialError> {
-        self.list_matching(after, None)
+        self.list_matching(after, None, false)
+    }
+
+    pub fn list_for_app(
+        &self,
+        after: i64,
+        app_id: &str,
+    ) -> Result<CredentialPage, CredentialError> {
+        self.require_app(app_id)?;
+        self.list_matching(after, Some(app_id), false)
     }
 
     fn list_matching(
         &self,
         after: i64,
         app_id: Option<&str>,
+        only_ingestion: bool,
     ) -> Result<CredentialPage, CredentialError> {
         let connection = open_operational(&self.shared.database)?;
-        let mut statement = connection.prepare(if app_id.is_some() {
+        let mut statement = connection.prepare(if only_ingestion {
             "SELECT id, app_id, role, managed, seed_present, revoked
              FROM service_credentials WHERE id > ?1 AND app_id = ?3 AND role = 'ingestion'
+             ORDER BY id LIMIT ?2"
+        } else if app_id.is_some() {
+            "SELECT id, app_id, role, managed, seed_present, revoked
+             FROM service_credentials WHERE id > ?1 AND app_id = ?3
              ORDER BY id LIMIT ?2"
         } else {
             "SELECT id, app_id, role, managed, seed_present, revoked
@@ -474,10 +591,16 @@ impl CredentialManager {
         )
     }
 
-    pub fn revoke(&self, session: &Session, csrf: &str, id: i64) -> Result<(), CredentialError> {
+    pub fn revoke(
+        &self,
+        session: &Session,
+        csrf: &str,
+        id: i64,
+        app_id: Option<&str>,
+    ) -> Result<(), CredentialError> {
         self.mutate(
             |transaction| validate_admin(session, csrf, transaction),
-            |transaction| revoke_in(transaction, id),
+            |transaction| revoke_in(transaction, id, app_id),
         )
     }
 
@@ -486,38 +609,49 @@ impl CredentialManager {
         authorize: impl FnOnce(&Transaction<'_>) -> Result<(), CredentialError>,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T, CredentialError>,
     ) -> Result<T, CredentialError> {
-        self.mutate_generation(authorize, operation, None)
+        self.mutate_generation(authorize, operation, AppUpdate::None)
     }
 
     fn mutate_generation<T>(
         &self,
         authorize: impl FnOnce(&Transaction<'_>) -> Result<(), CredentialError>,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T, CredentialError>,
-        enrollment: Option<Arc<IngestApp>>,
+        update: AppUpdate<'_>,
     ) -> Result<T, CredentialError> {
         let mut live = self
             .shared
             .live
             .write()
             .map_err(|_| CredentialError::Store)?;
-        if let Some(app) = &enrollment {
-            if live.app_ids.contains(app.id()) {
-                return Err(CredentialError::AppExists);
-            }
-            if live.app_ids.len() >= MAX_APPS {
-                return Err(CredentialError::Capacity);
-            }
-        }
         let mut connection = open_operational(&self.shared.database)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&transaction)?;
+        match &update {
+            AppUpdate::Register(app) if live.app_ids.contains(app.id()) => {
+                return Err(CredentialError::AppExists);
+            }
+            AppUpdate::Register(_) if live.app_ids.len() >= MAX_APPS => {
+                return Err(CredentialError::Capacity);
+            }
+            AppUpdate::Archive(id) if !live.managed_ids.contains(*id) => {
+                return Err(CredentialError::UnknownApp);
+            }
+            _ => {}
+        }
         let result = operation(&transaction)?;
         let next = snapshot(&transaction)?;
         transaction.commit()?;
         live.tokens = next;
-        if let Some(app) = enrollment {
-            live.app_ids.insert(app.id().to_owned());
-            live.new_apps.insert(app.id().to_owned(), app);
+        match update {
+            AppUpdate::Register(app) => {
+                live.app_ids.insert(app.id().to_owned());
+                live.managed_ids.insert(app.id().to_owned());
+                live.new_apps.insert(app.id().to_owned(), app);
+            }
+            AppUpdate::Archive(id) => {
+                live.archived_ids.insert(id.to_owned());
+            }
+            AppUpdate::None => {}
         }
         Ok(result)
     }
@@ -528,6 +662,15 @@ impl CredentialManager {
         app_id: &str,
         role: CredentialRole,
     ) -> Result<IssuedCredential, CredentialError> {
+        if role == CredentialRole::Ingestion
+            && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM service_archived_apps WHERE app_id = ?1)",
+                [app_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(CredentialError::UnknownApp);
+        }
         let active: usize = transaction.query_row(
             "SELECT count(*) FROM service_credentials
              WHERE app_id = ?1 AND revoked = 0 AND (managed = 1 OR seed_present = 1)",
@@ -674,10 +817,15 @@ fn validate_admin(
     Ok(())
 }
 
-fn revoke_in(transaction: &Transaction<'_>, id: i64) -> Result<(), CredentialError> {
+fn revoke_in(
+    transaction: &Transaction<'_>,
+    id: i64,
+    app_id: Option<&str>,
+) -> Result<(), CredentialError> {
     if transaction.execute(
-        "UPDATE service_credentials SET revoked = 1 WHERE id = ?1",
-        [id],
+        "UPDATE service_credentials SET revoked = 1
+         WHERE id = ?1 AND (?2 IS NULL OR app_id = ?2)",
+        params![id, app_id],
     )? == 0
     {
         return Err(CredentialError::UnknownToken);
@@ -796,7 +944,7 @@ mod tests {
         let manager = reopened;
         let observer = manager.clone();
         manager
-            .mutate(|_| Ok(()), |tx| revoke_in(tx, managed.id))
+            .mutate(|_| Ok(()), |tx| revoke_in(tx, managed.id, None))
             .unwrap();
         assert!(observer
             .authorize(CredentialRole::Analysis, &header_for(&managed.plaintext))
@@ -872,7 +1020,7 @@ mod tests {
         .unwrap();
         let first = manager.list(0).unwrap().records[0].id;
         manager
-            .mutate(|_| Ok(()), |tx| revoke_in(tx, first))
+            .mutate(|_| Ok(()), |tx| revoke_in(tx, first, None))
             .unwrap();
         let managed = manager
             .mutate(

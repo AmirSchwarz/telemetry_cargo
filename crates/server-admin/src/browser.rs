@@ -15,13 +15,38 @@ const SESSION_COOKIE: &str = "__Host-telemetry_admin";
 const LOGIN_COOKIE: &str = "__Host-telemetry_login";
 const LOGIN_CHALLENGE_SECONDS: u64 = 10 * 60;
 const CSP: &str = "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'";
-const STYLES: &str = "body{max-width:34rem;margin:10vh auto;padding:0 1.5rem;font:1rem/1.5 system-ui;color:#172131;background:#f4f6fb}main{padding:2rem;background:#fff;border:1px solid #cdd5e4;border-radius:.75rem}h1{margin-top:0;font-size:1.75rem}label{display:block;font-weight:600}input[type=password],input[name=totp]{box-sizing:border-box;width:100%;margin:.3rem 0 1rem;padding:.65rem;border:1px solid #5b6780;border-radius:.35rem;font:inherit}button{padding:.5rem 1rem;border:0;border-radius:.35rem;background:#233f86;color:#fff;font:inherit;font-weight:600}p[role=alert]{color:#86261d}";
+const STYLES: &str = "
+    *{box-sizing:border-box}
+    body{margin:0;padding:clamp(1rem,8vh,5rem) 1rem;background:#f5f6fa;color:#182237;font:1rem/1.5 system-ui,sans-serif}
+    main{max-width:28rem;margin:auto;padding:clamp(1.25rem,5vw,2.25rem);background:#fff;border:1px solid #dce1eb;border-radius:.65rem}
+    h1{margin:.65rem 0 1.15rem;font-size:1.75rem;line-height:1.2;letter-spacing:-.035em}
+    .brand{font-weight:750;color:#3049ac}
+    label{display:block;font-weight:600}
+    input[type=password],input[name=totp]{width:100%;margin:.3rem 0 1rem;padding:.65rem;border:1px solid #aeb8cc;border-radius:.4rem;font:inherit}
+    button{padding:.5rem 1rem;border:1px solid #3049ac;border-radius:.4rem;background:#3049ac;color:#fff;font:inherit;font-weight:650;cursor:pointer}
+    button:hover{background:#263b92}
+    a{color:#3049ac}
+    :focus-visible{outline:3px solid #5364d5;outline-offset:3px}
+    p[role=alert]{color:#93232e}
+";
 
 /// Admin pages can be merged into the server router. A HTTPS reverse proxy
 /// is required for browsers to send the Secure admin cookies.
 pub fn routes(admin: Admin) -> Router {
+    routes_with_landing(admin, None)
+}
+
+/// Use a portal landing route when embedding the browser in the telemetry server.
+pub fn routes_with_landing(admin: Admin, landing: Option<&'static str>) -> Router {
     Router::new()
-        .route("/admin", get(overview))
+        .route(
+            "/admin",
+            get(move |state, headers| overview(state, headers, landing)),
+        )
+        .route(
+            "/admin/account",
+            get(|state, headers| overview(state, headers, None)),
+        )
         .route("/admin/login", get(login_form).post(login))
         .route("/admin/logout", post(logout))
         .layer(DefaultBodyLimit::max(4_096))
@@ -110,12 +135,17 @@ async fn login(
     }
 }
 
-async fn overview(State(admin): State<Admin>, headers: HeaderMap) -> Response {
+async fn overview(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    landing: Option<&'static str>,
+) -> Response {
     match admin.authenticate(&headers).await {
+        Ok(Some(_)) if landing.is_some() => Redirect::to(landing.unwrap()).into_response(),
         Ok(Some(session)) => page(
             "Telemetry administration",
             &format!(
-                "<p><a href=\"/admin/errors\">Error inbox</a> · <a href=\"/admin/applications\">Applications</a> · <a href=\"/admin/alerts\">Alerts</a> · <a href=\"/admin/events\">Events</a> · <a href=\"/admin/storage\">Storage</a> · <a href=\"/admin/tokens\">Tokens</a></p><form method=\"post\" action=\"/admin/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Sign out</button></form><p><a href=\"/\">Corresponding source</a></p>",
+                "<p><a href=\"/admin/applications\">Back to Apps</a></p><form method=\"post\" action=\"/admin/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Sign out</button></form><p><a href=\"/\">Corresponding source</a></p>",
                 session.csrf_token()
             ),
         )
@@ -185,7 +215,7 @@ fn login_page(status: StatusCode, error: Option<&'static str>, requires_totp: bo
 
 fn page(heading: &'static str, content: &str) -> Html<String> {
     Html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{heading}</title><style>{STYLES}</style></head><body><main><h1>{heading}</h1>{content}</main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{heading}</title><style>{STYLES}</style></head><body><main><span class=\"brand\">Telemetrics</span><h1>{heading}</h1>{content}</main></body></html>"
     ))
 }
 
