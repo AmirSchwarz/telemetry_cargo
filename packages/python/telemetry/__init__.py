@@ -5,10 +5,14 @@ All collection, schemas, consent and queue behavior are owned by Rust.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
+from itertools import islice
 import json
 import logging
 import time
+import traceback
+from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
 from ._native import NativeTelemetry
@@ -35,6 +39,15 @@ class Telemetry:
 
     def capture_error(self, code: str, message: str = "") -> None:
         self._command("capture_error", code=code, message=message)
+
+    def report_error_with_stack(self, report: Mapping[str, Any], error: BaseException) -> None:
+        """Submit frames from the original exception when extended support is enabled."""
+        frames = deque(islice(traceback.walk_tb(error.__traceback__), 256), maxlen=32)
+        stack = "\n".join(
+            f"at {frame.f_code.co_name} ({Path(frame.f_code.co_filename).name}:{line})"
+            for frame, line in reversed(frames)
+        )
+        self._command("report_error_with_stack", report=dict(report), stacktrace=stack)
 
     def increment(self, name: str, amount: float = 1) -> None:
         self._command("increment", name=name, amount=amount)

@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use telemetry_privacy::PrivacyGate;
 use telemetry_queue::{EventQueue, MemoryQueue};
+use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{error_context, new_id, now_unix_ms, validate_id, Registry};
 
 const MAX_STATE_ENTRIES: usize = 256;
@@ -110,6 +111,22 @@ pub struct ErrorReport<'a> {
     pub operation: &'a str,
     pub severity: ErrorSeverity,
     pub recoverability: Recoverability,
+}
+
+/// Identity and release metadata captured when a previous process crashed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveredCrash<'a> {
+    pub app_id: &'a str,
+    pub event_id: &'a str,
+    pub occurred_at: u64,
+    pub app_version: &'a str,
+}
+
+/// Whether a recovered report reached the configured queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CrashReportOutcome {
+    Queued,
+    Denied,
 }
 
 /// A diagnostic below Error with fixed, application-defined labels.
@@ -297,7 +314,32 @@ impl State {
         }
         self.gate.sanitize(definition, &mut properties);
         let category = definition.category;
-        let event = Event {
+        let event = self.event_envelope(name, category, properties, workflow_id, occurred_at);
+        self.registry
+            .validate(&event, &self.config.limits)
+            .map_err(|_| Error::InvalidInput("event violates registry or data limits"))?;
+        if name == "error"
+            && event
+                .properties
+                .get("severity")
+                .and_then(Value::as_str)
+                .and_then(DiagnosticSeverity::from_exported_label)
+                .is_some_and(|severity| !self.diagnostic_sampling.keep(severity))
+        {
+            return Ok(());
+        }
+        self.enqueue_event(event, now_unix_ms())
+    }
+
+    fn event_envelope(
+        &self,
+        name: &str,
+        category: Category,
+        properties: Properties,
+        workflow_id: Option<String>,
+        occurred_at: u64,
+    ) -> Event {
+        Event {
             schema_version: 1,
             event_id: new_id(),
             app_id: self.config.app_id.clone(),
@@ -314,23 +356,13 @@ impl State {
                 None
             },
             workflow_id,
-        };
-        self.registry
-            .validate(&event, &self.config.limits)
-            .map_err(|_| Error::InvalidInput("event violates registry or data limits"))?;
-        if name == "error"
-            && event
-                .properties
-                .get("severity")
-                .and_then(Value::as_str)
-                .and_then(DiagnosticSeverity::from_exported_label)
-                .is_some_and(|severity| !self.diagnostic_sampling.keep(severity))
-        {
-            return Ok(());
         }
+    }
+
+    fn enqueue_event(&mut self, event: Event, queued_at: u64) -> Result<(), Error> {
         let dropped = self
             .queue
-            .enqueue(event, now_unix_ms())
+            .enqueue(event, queued_at)
             .map_err(|_| Error::Queue)?;
         self.diagnostics.accepted = self.diagnostics.accepted.saturating_add(1);
         self.diagnostics.dropped = self.diagnostics.dropped.saturating_add(dropped as u64);
@@ -441,6 +473,20 @@ fn props(values: impl IntoIterator<Item = (&'static str, Value)>) -> Properties 
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .collect()
+}
+
+fn stack_error_properties(report: ErrorReport<'_>, stacktrace: Option<&str>) -> Properties {
+    let mut properties = diagnostic_properties(
+        report.code,
+        report.component,
+        report.operation,
+        report.severity,
+        report.recoverability,
+    );
+    if let Some(frames) = stacktrace.and_then(sanitize_stack) {
+        properties.insert(STACKTRACE_PROPERTY.to_owned(), Value::String(frames));
+    }
+    properties
 }
 
 fn diagnostic_properties(
@@ -753,6 +799,11 @@ impl Telemetry {
     pub fn event(&self, name: &str, properties: Properties) -> Result<(), Error> {
         let mut state = self.state()?;
         state.open()?;
+        if name == STACK_ERROR_EVENT {
+            return Err(Error::InvalidInput(
+                "use the structured stack reporting API",
+            ));
+        }
         state.emit(name, properties, None)
     }
 
@@ -787,6 +838,79 @@ impl Telemetry {
     /// No exception text or arbitrary context is accepted.
     pub fn report_error(&self, report: ErrorReport<'_>) -> Result<(), Error> {
         self.report_structured_error(report, None, None)
+    }
+
+    /// Queue a structured error with sanitized frames after Extended Support
+    /// consent. With Extended Support disabled, ordinary diagnostic consent
+    /// controls reporting and the supplied stack is left untouched.
+    pub fn report_error_with_stack(
+        &self,
+        report: ErrorReport<'_>,
+        stacktrace: &str,
+    ) -> Result<(), Error> {
+        let mut state = self.state()?;
+        state.open()?;
+        if state.gate.enabled(Category::ExtendedSupport) {
+            state.emit(
+                STACK_ERROR_EVENT,
+                stack_error_properties(report, Some(stacktrace)),
+                None,
+            )
+        } else {
+            state.emit("error", stack_error_properties(report, None), None)
+        }
+    }
+
+    /// Requeue a fatal report from local recovery storage with its original
+    /// event identity, timestamp, and app release. Reuse the same event ID on
+    /// retry. A queue receipt alone does not confirm delivery.
+    pub fn report_recovered_crash(
+        &self,
+        report: ErrorReport<'_>,
+        stacktrace: Option<&str>,
+        occurrence: RecoveredCrash<'_>,
+    ) -> Result<CrashReportOutcome, Error> {
+        let mut state = self.state()?;
+        if occurrence.app_id != state.config.app_id {
+            return Err(Error::InvalidInput(
+                "crash report belongs to another application",
+            ));
+        }
+        if !state.eligible(Category::ExtendedSupport)? {
+            return Ok(CrashReportOutcome::Denied);
+        }
+        if report.severity != ErrorSeverity::Fatal || occurrence.occurred_at == 0 {
+            return Err(Error::InvalidInput("invalid recovered crash report"));
+        }
+        let mut event = state.event_envelope(
+            STACK_ERROR_EVENT,
+            Category::ExtendedSupport,
+            stack_error_properties(report, stacktrace),
+            None,
+            occurrence.occurred_at,
+        );
+        event.event_id = occurrence.event_id.to_owned();
+        event.app_version = occurrence.app_version.to_owned();
+        state
+            .registry
+            .validate(&event, &state.config.limits)
+            .map_err(|_| Error::InvalidInput("recovered crash violates registry or data limits"))?;
+        let queued_at = now_unix_ms();
+        if !state
+            .queue
+            .contains_event(occurrence.event_id, queued_at)
+            .map_err(|_| Error::Queue)?
+        {
+            state.enqueue_event(event, queued_at)?;
+            if !state
+                .queue
+                .contains_event(occurrence.event_id, queued_at)
+                .map_err(|_| Error::Queue)?
+            {
+                return Err(Error::Queue);
+            }
+        }
+        Ok(CrashReportOutcome::Queued)
     }
 
     /// Queues a structured error with a previously registered grouping key.
@@ -1245,6 +1369,8 @@ impl Telemetry {
             "encrypted_persistence": false,
             "native_crash_capture": false,
             "crash_session_recovery": false,
+            "stack_traces": true,
+            "recovered_crash_reporting": true,
             "automatic_process_metrics": false,
             "browser_indexeddb": false
         })

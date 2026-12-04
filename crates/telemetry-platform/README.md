@@ -59,3 +59,52 @@ effort on a Rust panic and may wait for filesystem sync.
 Tested on Linux x86_64 with synthetic process exits and Rust panics. Other
 Unix targets have not been validated. Starting a consented marker on a
 non-Unix target returns `Unsupported`.
+
+## Upload a terminal Rust panic on the next launch
+
+Unix applications can opt in to a bounded crash report with
+`telemetry::crash::CrashRecovery`. Enable Extended Support consent in the SDK
+configuration, then grant local crash capture consent. Use a private, per-app
+state directory with mode `0700`. Keep the prior app version in the server's
+accepted releases while crash reports from it can still arrive. The report uses
+error code `crash.rust_panic`, component `runtime`, operation `app.run`, and
+severity `fatal`. Register the code, component, and operation in the app's error
+vocabulary.
+
+```rust
+use std::time::Duration;
+use telemetry::crash::CrashRecovery;
+use telemetry::platform::crash::CrashMarkerConsent;
+
+let recovery = CrashRecovery::start(private_state, &config, CrashMarkerConsent::Granted)?;
+let sdk = telemetry::init(config)?;
+
+if let Some(recovery) = recovery {
+    // A failed export leaves the pending report available for a later retry.
+    let recovery_result = recovery.upload_previous(&sdk, Duration::from_secs(2));
+    // Handle or log recovery_result without disrupting app startup.
+
+    let host_hook = std::panic::take_hook();
+    std::panic::set_hook(recovery.wrap_panic_hook(host_hook));
+    recovery.run(run_application);
+    recovery.finish()?;
+} else {
+    run_application();
+}
+```
+
+Wrap the outermost application entry point. Panics recovered inside that boundary
+do not create a crash report. A panic that escapes it leaves one
+`crash-report.v1` file for the next launch. Its bounded stack contains recognized
+frame symbols and source basenames. Capturing the stack is best effort. The
+original capture timestamp, app release, and event ID let the receiver group and
+deduplicate retries. The local file stays until export succeeds, and the oldest
+pending report takes precedence if the app panics again before it can export.
+Reports expire after seven days and are discarded on recovery or replaced by
+a newer terminal panic.
+
+Call `withdraw()` when disabling local capture and turn off Extended Support to
+purge queued reports. If the user withdrew consent between launches, call
+`CrashRecovery::discard_previous(private_state)`. This recovery covers Rust panics
+that reach the configured boundary. Native signals, forced termination, and
+panics on threads outside the boundary have no automatic stack capture here.

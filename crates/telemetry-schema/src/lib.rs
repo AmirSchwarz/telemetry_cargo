@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fmt, time::SystemTime};
 mod diagnostic_severity;
 mod error_context;
 mod remote_settings;
+pub mod stack;
 mod window;
 
 pub use diagnostic_severity::{diagnostic_otlp_severity, DiagnosticSeverity};
@@ -96,6 +97,7 @@ pub enum PropertyRule {
     Boolean,
     Enum(Vec<String>),
     RedactedText,
+    StackTrace,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +209,12 @@ impl Registry {
         }
         for (key, rule) in &definition.properties {
             validate_id(key)?;
+            if *rule == PropertyRule::StackTrace
+                && !(definition.name == stack::STACK_ERROR_EVENT
+                    && key == stack::STACKTRACE_PROPERTY)
+            {
+                return Err(SchemaError("stack trace property is reserved"));
+            }
             if let PropertyRule::Enum(values) = rule {
                 if values.is_empty() || values.len() > 64 {
                     return Err(SchemaError("invalid property enum"));
@@ -238,7 +246,8 @@ impl Registry {
         if event.category != definition.category {
             return Err(SchemaError("event category mismatch"));
         }
-        if event.event_name == "error" {
+        let extended_error = event.event_name == stack::STACK_ERROR_EVENT;
+        if event.event_name == "error" || extended_error {
             let typed_fields = ["component", "operation", "severity", "recoverability"];
             let present = typed_fields
                 .iter()
@@ -252,11 +261,11 @@ impl Registry {
                 .and_then(Value::as_str)
                 .and_then(DiagnosticSeverity::from_exported_label)
                 .is_some();
-            if ((present != 0 || grouped || contextual)
+            if ((extended_error || present != 0 || grouped || contextual)
                 && (present != typed_fields.len()
                     || !event.properties.contains_key("code")
                     || event.properties.contains_key("message")))
-                || (grouped && lower)
+                || ((extended_error || grouped) && lower)
             {
                 return Err(SchemaError("invalid structured error properties"));
             }
@@ -274,6 +283,7 @@ impl Registry {
                     .as_str()
                     .is_some_and(|s| allowed.iter().any(|a| a == s)),
                 PropertyRule::RedactedText => value.as_str() == Some(REDACTED),
+                PropertyRule::StackTrace => value.as_str().is_some_and(stack::validate_stack),
             };
             if !valid {
                 return Err(SchemaError("property value violates schema"));
@@ -332,9 +342,13 @@ pub fn validate_envelope(event: &Event, limits: &Limits) -> Result<(), SchemaErr
     }
     for (key, value) in &event.properties {
         validate_id(key)?;
-        if value
-            .as_str()
-            .is_some_and(|s| s.len() > limits.max_string_bytes)
+        let max_string_bytes =
+            if event.event_name == stack::STACK_ERROR_EVENT && key == stack::STACKTRACE_PROPERTY {
+                stack::MAX_STACK_BYTES
+            } else {
+                limits.max_string_bytes
+            };
+        if value.as_str().is_some_and(|s| s.len() > max_string_bytes)
             || value.is_array()
             || value.is_object()
             || value.is_null()

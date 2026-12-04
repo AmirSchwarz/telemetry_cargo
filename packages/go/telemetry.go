@@ -30,6 +30,15 @@ const (
 	Cancelled ActionResult = "cancelled"
 )
 
+// ErrorReport identifies an error using the application's registered vocabulary.
+type ErrorReport struct {
+	Code           string `json:"code"`
+	Component      string `json:"component"`
+	Operation      string `json:"operation"`
+	Severity       string `json:"severity"`
+	Recoverability string `json:"recoverability"`
+}
+
 type WorkflowOutcome string
 
 const (
@@ -150,6 +159,15 @@ func (sdk *Telemetry) Action(id string, result ActionResult) error {
 func (sdk *Telemetry) CaptureError(code, message string) error {
 	return sdk.invoke("capture_error", map[string]any{"code": code, "message": message})
 }
+
+// ReportErrorWithStack submits frames captured where the error occurred.
+// The stack is included only with extended support consent.
+func (sdk *Telemetry) ReportErrorWithStack(report ErrorReport, stack string) error {
+	return sdk.invoke("report_error_with_stack", map[string]any{
+		"report": report, "stacktrace": stack,
+	})
+}
+
 func (sdk *Telemetry) Increment(name string, amount float64) error {
 	return sdk.invoke("increment", map[string]any{"name": name, "amount": amount})
 }

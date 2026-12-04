@@ -160,3 +160,79 @@ impl CrashMarker {
         }
     }
 }
+
+/// Bounded, locked storage for a pending crash report. The host supplies only
+/// privacy-filtered bytes and holds this lock for the lifetime of its session.
+#[cfg(unix)]
+pub struct CrashReportStore(std::fs::File);
+
+#[cfg(unix)]
+impl CrashReportStore {
+    const NAME: &'static str = "crash-report.v1";
+    const MAX_PAYLOAD_BYTES: usize = 4608;
+    const HEADER_BYTES: usize = 8;
+
+    /// Open a report slot in an existing private directory.
+    pub fn open(directory: &Path) -> Result<Self, CrashMarkerError> {
+        let file = unix::open_locked(directory, Self::NAME, true)?
+            .ok_or(CrashMarkerError::InsecureMarker)?;
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(Self(file))
+    }
+
+    /// Remove any old report without creating a new file.
+    pub fn discard(directory: &Path) -> Result<(), CrashMarkerError> {
+        if let Some(file) = unix::open_locked(directory, Self::NAME, false)? {
+            Self(file).clear()?;
+        }
+        Ok(())
+    }
+
+    /// Return a complete report, or None for an empty or interrupted slot.
+    pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        use std::os::unix::fs::FileExt;
+        let size = self.0.metadata()?.len();
+        if !(Self::HEADER_BYTES as u64 + 1..=(Self::HEADER_BYTES + Self::MAX_PAYLOAD_BYTES) as u64)
+            .contains(&size)
+        {
+            return Ok(None);
+        }
+        let mut header = [0; Self::HEADER_BYTES];
+        self.0.read_exact_at(&mut header, 0)?;
+        let mut length = [0; 4];
+        length.copy_from_slice(&header[4..]);
+        if &header[..4] != b"TCR1"
+            || u64::from(u32::from_le_bytes(length)) != size - Self::HEADER_BYTES as u64
+        {
+            return Ok(None);
+        }
+        let mut payload = vec![0; size as usize - Self::HEADER_BYTES];
+        self.0
+            .read_exact_at(&mut payload, Self::HEADER_BYTES as u64)?;
+        Ok(Some(payload))
+    }
+
+    /// Persist one bounded payload. A partial write is discarded on recovery.
+    pub fn write(&self, payload: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if payload.is_empty() || payload.len() > Self::MAX_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid crash report length",
+            ));
+        }
+        self.0.set_len(0)?;
+        self.0.write_all_at(payload, Self::HEADER_BYTES as u64)?;
+        let mut header = [0; Self::HEADER_BYTES];
+        header[..4].copy_from_slice(b"TCR1");
+        header[4..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.0.write_all_at(&header, 0)?;
+        self.0.sync_all()
+    }
+
+    /// Durably erase the report while retaining the lock and inode.
+    pub fn clear(&self) -> io::Result<()> {
+        self.0.set_len(0)?;
+        self.0.sync_all()
+    }
+}

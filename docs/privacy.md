@@ -18,6 +18,10 @@ Use fixed semantic names such as `search.submit` and `document.import`, not user
 
 The standard error API retains a controlled error code and replaces the entire raw message with `[redacted]`. It does not attempt to preserve free text with a PII-detection regex. The tracing bridge exports only explicitly supplied `telemetry_code` values on error events; the Python logging handler uses the fixed code `python.logging`. Logging text, paths and tracebacks are not exported by those adapters.
 
+The explicit stack-reporting API uses `extended_support` consent. It keeps at most 32 recognized frames or 4 KiB per stack. It processes runtime frame text into function symbols, source file basenames and line numbers. Raw exception messages, arguments, full paths and raw addresses are discarded. Pass compiler- or runtime-generated frames. Symbols and filenames can still be sensitive if the application derives them from user data.
+
+Rust and Kotlin crash capture require separate host opt-in and a private report directory. When withdrawing consent, disarm capture and clear the pending report as well as turning off Extended Support in the SDK. Withdrawal clears the local capture and queue paths. Server-side copies follow the collector's retention policy.
+
 Do not put credentials, usernames, device IDs, file paths, document content, search terms or URLs in semantic identifiers, enum values, metric names or application metadata. Custom registry definitions are application code and need the same review as built-in definitions.
 
 Event IDs are random. Session IDs and workflow IDs are ephemeral random identifiers. Events also contain app ID/version, SDK version, platform, category and a wall-clock Unix-millisecond timestamp. Durations use monotonic clocks. Session aggregates can still be identifiable; they are not automatically anonymous.

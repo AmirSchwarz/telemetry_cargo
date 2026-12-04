@@ -1,5 +1,5 @@
 use crate::{
-    admin_events::representative_event,
+    admin_events::{has_stack, representative_event},
     admin_ui::{self, escape, page_start, url_encode, Section, PAGE_END},
     credentials::CredentialManager,
     read_api::{format_fingerprint, parse_fingerprint},
@@ -369,7 +369,29 @@ async fn report(
             fingerprint,
             record.sample_sequence,
             record.sample_received.unwrap_or(last_received),
+            false,
         );
+        let sample = if sample
+            .as_ref()
+            .ok()
+            .and_then(|page| page.records.first())
+            .is_some_and(has_stack)
+        {
+            sample
+        } else {
+            representative_event(
+                &context.database,
+                &context.archive_directory,
+                &app,
+                fingerprint,
+                None,
+                last_received,
+                true,
+            )
+            .ok()
+            .filter(|page| !page.records.is_empty())
+            .map_or(sample, Ok)
+        };
         let event = sample.as_ref().ok().and_then(|page| page.records.first());
         let sample_json = event
             .and_then(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok());
@@ -392,13 +414,36 @@ async fn report(
         )
         .unwrap();
         match (event, sample_json) {
-            (Some(event), Some(payload)) => {
+            (Some(event), Some(mut payload)) => {
+                let stack = payload["properties"]
+                    .as_object_mut()
+                    .and_then(|properties| properties.remove("stacktrace"));
+                write!(
+                    html,
+                    "<p><a href=\"/admin/events/{}?app={app_url}&amp;at={}\">Open event</a></p>",
+                    event.sequence,
+                    event.received_ms,
+                )
+                .unwrap();
+                if let Some(stack) = stack.as_ref().and_then(serde_json::Value::as_str) {
+                    let received = utc(&connection, event.received_ms as u64)?;
+                    let release = payload["app_version"].as_str().unwrap_or("Unknown release");
+                    let platform = payload["platform"].as_str().unwrap_or("Unknown platform");
+                    write!(
+                        html,
+                        "<h3>Stack trace</h3><p class=\"muted\">{} · {} · Received {received}</p>\
+                         <pre id=\"error-stack\">{}</pre>\
+                         <button type=\"button\" data-copy=\"error-stack\" hidden>Copy stack trace</button>",
+                        escape(release),
+                        escape(platform),
+                        escape(stack),
+                    )
+                    .unwrap();
+                }
                 let payload = serde_json::to_string_pretty(&payload).map_err(unavailable)?;
                 write!(
                     html,
-                    "<p><a href=\"/admin/events/{}?app={app_url}&amp;at={}\">Open event</a></p><pre>{}</pre>",
-                    event.sequence,
-                    event.received_ms,
+                    "<details><summary>Normalized event fields</summary><pre>{}</pre></details>",
                     escape(&payload)
                 )
                 .unwrap();

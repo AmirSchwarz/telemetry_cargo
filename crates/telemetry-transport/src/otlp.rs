@@ -10,8 +10,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use telemetry_schema::{
-    diagnostic_otlp_severity, validate_envelope, Category, Event, Limits, Registry, WindowMetric,
-    COUNTER_WINDOW_EVENT, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
+    diagnostic_otlp_severity,
+    stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
+    validate_envelope, Category, Event, Limits, Registry, WindowMetric, COUNTER_WINDOW_EVENT,
+    SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
 };
 
 const MAX_EVENTS: usize = 1_024;
@@ -301,18 +303,22 @@ fn metric_window(
 }
 
 fn log(event: &Event, timestamp: u64) -> Result<Value, TransportError> {
-    let (severity_number, severity_text) = if event.event_name == "error" {
-        diagnostic_otlp_severity(&event.properties)
-            .map_err(|_| invalid("invalid structured diagnostic severity"))?
-    } else {
-        (9, "INFO")
-    };
+    let (severity_number, severity_text) =
+        if matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT) {
+            diagnostic_otlp_severity(&event.properties)
+                .map_err(|_| invalid("invalid structured diagnostic severity"))?
+        } else {
+            (9, "INFO")
+        };
     let mut attributes = common_attributes(event);
     for (key, value) in &event.properties {
-        attributes.push(attribute(
-            &format!("telemetry.property.{key}"),
-            any_value(value)?,
-        ));
+        let attribute_name = if event.event_name == STACK_ERROR_EVENT && key == STACKTRACE_PROPERTY
+        {
+            OTLP_STACKTRACE_ATTRIBUTE.to_owned()
+        } else {
+            format!("telemetry.property.{key}")
+        };
+        attributes.push(attribute(&attribute_name, any_value(value)?));
     }
     Ok(json!({
         "timeUnixNano":timestamp.to_string(),
@@ -653,6 +659,60 @@ mod tests {
             .properties
             .insert("grouping_key".to_owned(), json!("temporary-io"));
         assert!(otlp_requests(&[grouped]).is_err());
+    }
+
+    #[test]
+    fn extended_error_exports_the_standard_stack_attribute() {
+        let stack = "at importDocument (import.js:12:8)";
+        let mut report = event(
+            STACK_ERROR_EVENT,
+            Category::ExtendedSupport,
+            json!({
+                "code": "import.failed",
+                "component": "documents",
+                "operation": "import",
+                "severity": "fatal",
+                "recoverability": "unrecoverable",
+                "stacktrace": stack,
+            }),
+        );
+        let requests = otlp_requests(std::slice::from_ref(&report)).unwrap();
+        let log = &requests[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+        assert_eq!(log["body"]["stringValue"], STACK_ERROR_EVENT);
+        assert_eq!(log["severityNumber"], 24);
+        assert_eq!(
+            attribute_value(&log["attributes"], OTLP_STACKTRACE_ATTRIBUTE)["stringValue"],
+            stack
+        );
+        #[cfg(feature = "protobuf")]
+        {
+            use opentelemetry_proto::tonic::{
+                collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
+            };
+            use prost::Message;
+
+            let body = crate::otlp_protobuf::encode(&requests[0], 8192).unwrap();
+            let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+            let attribute = log
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == OTLP_STACKTRACE_ATTRIBUTE)
+                .unwrap();
+            assert_eq!(
+                attribute.value.as_ref().unwrap().value,
+                Some(any_value::Value::StringValue(stack.to_owned()))
+            );
+        }
+        report.properties.insert(
+            "stacktrace".to_owned(),
+            json!("at main (/home/user/main.rs:8)"),
+        );
+        assert!(otlp_requests(std::slice::from_ref(&report)).is_err());
+        report.properties.remove("stacktrace");
+        assert!(otlp_requests(std::slice::from_ref(&report)).is_ok());
+        report.category = Category::Diagnostics;
+        assert!(otlp_requests(std::slice::from_ref(&report)).is_err());
     }
 
     #[test]

@@ -4,9 +4,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use telemetry_privacy::{Consent, PrivacyGate};
 use telemetry_queue::{EventQueue, MemoryQueue, QueueConfig};
+use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{
-    new_id, validate_id, DiagnosticSeverity, Event, EventDefinition, Limits, Properties, Registry,
-    COUNTER_WINDOW_EVENT, SPAN_WINDOW_EVENT,
+    new_id, validate_id, Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition,
+    Limits, Properties, Registry, COUNTER_WINDOW_EVENT, SPAN_WINDOW_EVENT,
 };
 use wasm_bindgen::prelude::*;
 
@@ -167,7 +168,12 @@ impl WasmTelemetry {
                     .retain_categories(&self.gate.allowed_categories())
                     .map_err(|_| failure())?;
             }
-            Command::Event { name, properties } => self.emit(&name, properties, now_ms)?,
+            Command::Event { name, properties } => {
+                if name == STACK_ERROR_EVENT {
+                    return Err(failure());
+                }
+                self.emit(&name, properties, now_ms)?;
+            }
             Command::RegisterEvent { definition } => {
                 // Session operations are not implemented in the browser subset.
                 if definition.category == telemetry_schema::Category::UsageSession {
@@ -185,6 +191,22 @@ impl WasmTelemetry {
                 props(json!({"code":code,"message":message}))?,
                 now_ms,
             )?,
+            Command::ReportErrorWithStack { report, stacktrace } => {
+                let with_stack = self.gate.enabled(Category::ExtendedSupport);
+                if with_stack || self.gate.enabled(Category::Diagnostics) {
+                    let mut properties =
+                        props(serde_json::to_value(report).map_err(|_| failure())?)?;
+                    let event = if with_stack {
+                        if let Some(stacktrace) = sanitize_stack(&stacktrace) {
+                            properties.insert(STACKTRACE_PROPERTY.to_owned(), stacktrace.into());
+                        }
+                        STACK_ERROR_EVENT
+                    } else {
+                        "error"
+                    };
+                    self.emit(event, properties, now_ms)?;
+                }
+            }
             Command::Increment { name, amount } => self.emit(
                 "metric.increment",
                 props(json!({"name":name,"amount":amount}))?,
@@ -252,6 +274,24 @@ fn props(value: Value) -> Result<Properties, JsValue> {
     serde_json::from_value(value).map_err(|_| failure())
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorReport {
+    code: String,
+    component: String,
+    operation: String,
+    severity: ErrorSeverity,
+    recoverability: Recoverability,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Recoverability {
+    Unknown,
+    Recoverable,
+    Unrecoverable,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
@@ -273,6 +313,10 @@ enum Command {
     CaptureError {
         code: String,
         message: String,
+    },
+    ReportErrorWithStack {
+        report: ErrorReport,
+        stacktrace: String,
     },
     Increment {
         name: String,

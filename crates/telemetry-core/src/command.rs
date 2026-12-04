@@ -1,6 +1,7 @@
 use super::{
-    ActionResult, Category, DiagnosticReport, DiagnosticSeverity, Error, ErrorReport,
-    ErrorSeverity, EventDefinition, Properties, Recoverability, Telemetry, WorkflowOutcome,
+    ActionResult, Category, CrashReportOutcome, DiagnosticReport, DiagnosticSeverity, Error,
+    ErrorReport, ErrorSeverity, EventDefinition, Properties, Recoverability, RecoveredCrash,
+    Telemetry, WorkflowOutcome,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +39,15 @@ enum Command {
     },
     ReportError {
         report: TypedReport<ErrorSeverity>,
+    },
+    ReportErrorWithStack {
+        report: TypedReport<ErrorSeverity>,
+        stacktrace: String,
+    },
+    ReportRecoveredCrash {
+        report: TypedReport<ErrorSeverity>,
+        stacktrace: Option<String>,
+        occurrence: CrashOccurrence,
     },
     ReportGroupedError {
         key: String,
@@ -156,6 +166,15 @@ impl TypedReport<DiagnosticSeverity> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrashOccurrence {
+    app_id: String,
+    event_id: String,
+    occurred_at: u64,
+    app_version: String,
+}
+
 impl Telemetry {
     /// Language-independent commands retain the same validation and privacy semantics.
     pub fn command(&self, command: Value) -> Result<Value, Error> {
@@ -181,6 +200,26 @@ impl Telemetry {
                 self.register_error_context(&key, &value)?
             }
             Command::ReportError { report } => self.report_error(report.error_report())?,
+            Command::ReportErrorWithStack { report, stacktrace } => {
+                self.report_error_with_stack(report.error_report(), &stacktrace)?
+            }
+            Command::ReportRecoveredCrash {
+                report,
+                stacktrace,
+                occurrence,
+            } => {
+                let result = self.report_recovered_crash(
+                    report.error_report(),
+                    stacktrace.as_deref(),
+                    RecoveredCrash {
+                        app_id: &occurrence.app_id,
+                        event_id: &occurrence.event_id,
+                        occurred_at: occurrence.occurred_at,
+                        app_version: &occurrence.app_version,
+                    },
+                )?;
+                return Ok(json!({ "queued": result == CrashReportOutcome::Queued }));
+            }
             Command::ReportGroupedError { key, report } => {
                 self.report_grouped_error(report.error_report(), &key)?
             }

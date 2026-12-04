@@ -24,3 +24,6 @@ pub fn init(config: Config) -> Result<Telemetry, Error> {
 mod tracing_adapter;
 #[cfg(feature = "tracing")]
 pub use tracing_adapter::TelemetryLayer;
+
+#[cfg(unix)]
+pub mod crash;

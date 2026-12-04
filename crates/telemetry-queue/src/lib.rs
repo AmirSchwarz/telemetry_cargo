@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     fmt,
 };
+use telemetry_schema::stack::STACK_ERROR_EVENT;
 use telemetry_schema::{
     validate_envelope, Category, DiagnosticSeverity, ErrorSeverity, Event, Limits,
 };
@@ -67,6 +68,13 @@ pub trait EventQueue: Send {
     /// without disturbing the existing queue. Duplicate event IDs are no-ops.
     fn enqueue(&mut self, event: Event, now_ms: u64) -> Result<usize, QueueError>;
     fn batch(&mut self, limit: usize, now_ms: u64) -> Result<Vec<Event>, QueueError>;
+    /// Check whether an event is still queued and within its retention window.
+    fn contains_event(&mut self, id: &str, now_ms: u64) -> Result<bool, QueueError> {
+        Ok(self
+            .batch(self.len(), now_ms)?
+            .iter()
+            .any(|event| event.event_id == id))
+    }
     fn acknowledge(&mut self, ids: &[String]) -> Result<(), QueueError>;
     fn retain_categories(&mut self, allowed: &BTreeSet<Category>) -> Result<(), QueueError>;
     fn len(&self) -> usize;
@@ -93,9 +101,11 @@ struct Entry {
 
 impl Entry {
     fn new(event: Event, encoded: String, queued_at: u64) -> Self {
-        let priority = if event.category == Category::Diagnostics {
+        let stack_report =
+            event.category == Category::ExtendedSupport && event.event_name == STACK_ERROR_EVENT;
+        let priority = if event.category == Category::Diagnostics || stack_report {
             let severity = event.properties.get("severity");
-            if event.event_name != "error" {
+            if event.event_name != "error" && !stack_report {
                 Priority::Diagnostic
             } else if severity
                 .and_then(serde_json::Value::as_str)
@@ -257,6 +267,13 @@ impl EventQueue for MemoryQueue {
             .retain(|e| !ids.contains(e.event.event_id.as_str()));
         self.recount();
         Ok(())
+    }
+
+    fn contains_event(&mut self, id: &str, now_ms: u64) -> Result<bool, QueueError> {
+        Ok(self.entries.iter().any(|entry| {
+            entry.event.event_id == id
+                && now_ms.saturating_sub(entry.queued_at) < self.config.ttl_ms
+        }))
     }
 
     fn retain_categories(&mut self, allowed: &BTreeSet<Category>) -> Result<(), QueueError> {
@@ -492,6 +509,9 @@ mod sqlite {
             candidate.acknowledge(ids)?;
             self.persist(candidate)
         }
+        fn contains_event(&mut self, id: &str, now_ms: u64) -> Result<bool, QueueError> {
+            self.memory.contains_event(id, now_ms)
+        }
         fn retain_categories(&mut self, allowed: &BTreeSet<Category>) -> Result<(), QueueError> {
             let mut candidate = self.memory.clone();
             candidate.retain_categories(allowed)?;
@@ -710,6 +730,28 @@ mod tests {
         );
         queue.acknowledge(&[critical.event_id]).unwrap();
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn recovered_fatal_events_keep_urgent_priority_and_expiry() {
+        let mut queue = MemoryQueue::new(config()).unwrap();
+        let mut crash = urgent("process.crashed", "fatal");
+        crash.category = Category::ExtendedSupport;
+        crash.event_name = STACK_ERROR_EVENT.into();
+        let id = crash.event_id.clone();
+        for record in [
+            event(Category::UsageAggregate, "a"),
+            event(Category::Diagnostics, "operation.failed"),
+            event(Category::UsageAggregate, "b"),
+        ] {
+            queue.enqueue(record, 0).unwrap();
+        }
+        assert_eq!(queue.enqueue(crash.clone(), 1).unwrap(), 1);
+        assert_eq!(queue.batch(1, 1).unwrap(), [crash.clone()]);
+        assert!(queue.contains_event(&id, 1).unwrap());
+        assert_eq!(queue.enqueue(crash, 2).unwrap(), 0);
+        assert_eq!(queue.len(), 3);
+        assert!(!queue.contains_event(&id, 101).unwrap());
     }
 
     #[test]

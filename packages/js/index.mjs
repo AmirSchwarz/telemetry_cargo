@@ -40,6 +40,9 @@ export class Telemetry {
   async registerEvent(definition) { await this.#async('register_event', { definition }); }
   async action(id, { result = 'success' } = {}) { await this.#async('action', { id, result }); }
   async captureError(code, message = '') { await this.#async('capture_error', { code, message }); }
+  async reportErrorWithStack(report, stacktrace) {
+    await this.#async('report_error_with_stack', { report, stacktrace });
+  }
   async increment(name, amount = 1) { await this.#async('increment', { name, amount }); }
   async screenEnter(id) { await this.#async('screen_enter', { id }); }
   async screenLeave(id) { await this.#async('screen_leave', { id }); }

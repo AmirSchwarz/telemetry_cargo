@@ -12,6 +12,35 @@ enum ActionResult { success, failure, cancelled }
 
 enum WorkflowOutcome { complete, cancelled, failed, timeout }
 
+enum TelemetryErrorSeverity { error, critical, fatal }
+
+enum TelemetryRecoverability { unknown, recoverable, unrecoverable }
+
+/// Application-defined identifiers registered in the server's error vocabulary.
+class TelemetryErrorReport {
+  final String code;
+  final String component;
+  final String operation;
+  final TelemetryErrorSeverity severity;
+  final TelemetryRecoverability recoverability;
+
+  const TelemetryErrorReport({
+    required this.code,
+    required this.component,
+    required this.operation,
+    this.severity = TelemetryErrorSeverity.error,
+    this.recoverability = TelemetryRecoverability.unknown,
+  });
+
+  Map<String, Object?> _json() => {
+    'code': code,
+    'component': component,
+    'operation': operation,
+    'severity': severity.name,
+    'recoverability': recoverability.name,
+  };
+}
+
 class TelemetryException implements Exception {
   final String message;
   const TelemetryException(this.message);
@@ -88,6 +117,44 @@ class Telemetry {
 
   Future<void> captureError(String code, String message) async {
     await command({'op': 'capture_error', 'code': code, 'message': message});
+  }
+
+  /// Use the stack from the original catch site. Sending frames requires
+  /// extended support consent.
+  Future<void> reportErrorWithStack(
+    TelemetryErrorReport report,
+    StackTrace stack,
+  ) async {
+    await command({
+      'op': 'report_error_with_stack',
+      'report': report._json(),
+      'stacktrace': stack.toString(),
+    });
+  }
+
+  /// Queues a report obtained from an app-owned crash store. Keep the same
+  /// event ID when retrying, and use the release that was running at the crash.
+  /// A false result means extended support consent is disabled.
+  Future<bool> reportRecoveredCrash(
+    TelemetryErrorReport report, {
+    required String eventId,
+    required int occurredAtUnixMs,
+    required String appId,
+    required String appVersion,
+    StackTrace? stack,
+  }) async {
+    final result = await command({
+      'op': 'report_recovered_crash',
+      'report': report._json(),
+      if (stack != null) 'stacktrace': stack.toString(),
+      'occurrence': {
+        'event_id': eventId,
+        'occurred_at': occurredAtUnixMs,
+        'app_id': appId,
+        'app_version': appVersion,
+      },
+    });
+    return result['queued'] as bool;
   }
 
   Future<void> increment(String name, num amount) async {

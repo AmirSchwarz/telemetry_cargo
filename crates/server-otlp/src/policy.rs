@@ -6,7 +6,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use telemetry_schema::{error_context, validate_id, Event, PropertyRule, Registry};
+use telemetry_schema::{
+    error_context, stack::STACK_ERROR_EVENT, validate_id, Event, PropertyRule, Registry,
+};
 
 use crate::{valid_version, Metadata};
 
@@ -83,6 +85,9 @@ impl IdentifierPolicy {
         let registry = Registry::default();
         let mut properties = BTreeMap::new();
         for (event, configured) in vocabulary.properties {
+            if event == STACK_ERROR_EVENT {
+                return Err(IdentifierPolicyError::UnknownIdentifierProperty);
+            }
             let definition = registry
                 .definition(&event)
                 .ok_or(IdentifierPolicyError::UnknownIdentifierProperty)?;
@@ -129,7 +134,7 @@ impl IdentifierPolicy {
         let Some(definition) = registry.definition(&event.event_name) else {
             return false;
         };
-        let is_error = event.event_name == "error";
+        let is_error = matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT);
         if is_error {
             let Ok(context) = error_context(&event.properties) else {
                 return false;
@@ -142,7 +147,9 @@ impl IdentifierPolicy {
                 return false;
             }
         }
-        let labels = self.properties.get(&event.event_name);
+        let labels = self
+            .properties
+            .get(if is_error { "error" } else { &event.event_name });
         event.properties.iter().all(|(property, value)| {
             if (is_error && matches!(property.as_str(), "context_key" | "context_value"))
                 || definition.properties.get(property) != Some(&PropertyRule::Identifier)

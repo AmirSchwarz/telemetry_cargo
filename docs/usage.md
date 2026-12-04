@@ -24,6 +24,15 @@ off even when an endpoint is configured. See the
 [URL setup checklist](opentelemetry.md#url-setup-checklist) and
 [authentication examples](opentelemetry.md#clickstack-authentication).
 
+## Errors with stack traces
+
+After obtaining permission, enable `extended_support` and pass the stack from the failure site to the binding's stack-reporting method. Use registered error identifiers for the code, component, and operation. Upgrade Telemetrics receivers before enabling stack export. Each error report shows a matching retained stack when available.
+
+- Rust applications can use `report_error_with_stack` and opt in to [next-launch Rust panic recovery](../crates/telemetry-platform/README.md#upload-a-terminal-rust-panic-on-the-next-launch).
+- Kotlin/JVM and Android can use the [JNI binding](../packages/kotlin/README.md) for handled exceptions and opt-in uncaught-exception recovery.
+- Swift and SwiftUI can use the [Swift package](../packages/swift/README.md) for handled stacks and to import symbolized reports from a host-owned crash collector.
+- Dart and Flutter can pass the `StackTrace` from `catch (error, stack)` to `reportErrorWithStack`. A host crash collector can submit a previous report with `reportRecoveredCrash`. JavaScript, Python, and Go expose handled-stack reporting through their language wrappers.
+
 ## Rust
 
 See the root README for the local Cargo dependency. The runnable sample is:

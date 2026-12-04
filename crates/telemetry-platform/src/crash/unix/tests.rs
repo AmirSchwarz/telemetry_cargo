@@ -233,3 +233,38 @@ fn marker_subprocess() {
     }
     std::process::exit(0);
 }
+
+#[test]
+fn crash_report_store_preserves_one_bounded_locked_record() {
+    use crate::crash::CrashReportStore;
+
+    let directory = TestDirectory::new();
+    let path = directory.0.join("crash-report.v1");
+    CrashReportStore::discard(&directory.0).unwrap();
+    assert!(!path.exists());
+    let store = CrashReportStore::open(&directory.0).unwrap();
+    assert!(matches!(
+        CrashReportStore::open(&directory.0),
+        Err(CrashMarkerError::InUse)
+    ));
+    assert!(store.read().unwrap().is_none());
+    store.write(b"synthetic stack").unwrap();
+    assert!(store.write(&[b'a'; 5000]).is_err());
+    assert_eq!(
+        store.read().unwrap().as_deref(),
+        Some(b"synthetic stack".as_slice())
+    );
+    drop(store);
+
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(11)
+        .unwrap();
+    let store = CrashReportStore::open(&directory.0).unwrap();
+    assert!(store.read().unwrap().is_none());
+    drop(store);
+    CrashReportStore::discard(&directory.0).unwrap();
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+}

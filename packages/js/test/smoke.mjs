@@ -29,6 +29,22 @@ assert.equal((await sdk.diagnostics()).queue_depth, 2);
 await sdk.setConsent('usage_aggregate', false);
 await sdk.setConsent('performance', false);
 assert.equal((await sdk.diagnostics()).queue_depth, 0);
+const report = {
+  code: 'import.failed', component: 'documents', operation: 'import',
+  severity: 'error', recoverability: 'recoverable',
+};
+const stack = 'Error: private message\n    at importDocument (/private/project/import.js:12:9)';
+await sdk.reportErrorWithStack(report, stack);
+assert.equal((await sdk.diagnostics()).queue_depth, 0);
+await sdk.setConsent('diagnostics', true);
+await sdk.reportErrorWithStack(report, stack);
+await sdk.setConsent('extended_support', true);
+await sdk.reportErrorWithStack(report, stack);
+assert.equal((await sdk.diagnostics()).queue_depth, 2);
+await sdk.setConsent('extended_support', false);
+assert.equal((await sdk.diagnostics()).queue_depth, 1);
+await sdk.setConsent('diagnostics', false);
+assert.equal((await sdk.diagnostics()).queue_depth, 0);
 const closing = sdk.shutdown();
 await assert.rejects(sdk.action('search.submit'), /closed/);
 await closing;

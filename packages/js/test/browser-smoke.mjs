@@ -66,6 +66,41 @@ assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
 assert.equal(sdk.diagnostics().queue_depth, 0);
 await sdk.shutdown();
 
+const stackReport = {
+  code: 'import.failed', component: 'documents', operation: 'import',
+  severity: 'error', recoverability: 'recoverable',
+};
+const rawStack = 'Error: private-filename\n    at importDocument (/private/project/import.js:12:9)';
+const stackSdk = await create();
+stackSdk.reportErrorWithStack(stackReport, rawStack);
+assert.equal(stackSdk.diagnostics().queue_depth, 0);
+stackSdk.setConsent('diagnostics', true);
+stackSdk.reportErrorWithStack(stackReport, rawStack);
+stackSdk.setConsent('extended_support', true);
+assert.throws(() => stackSdk.event('error.stack', { ...stackReport, stacktrace: 'at importDocument' }));
+stackSdk.reportErrorWithStack(stackReport, rawStack);
+assert.equal(stackSdk.diagnostics().queue_depth, 2);
+stackSdk.setConsent('extended_support', false);
+assert.equal(stackSdk.diagnostics().queue_depth, 1);
+stackSdk.setConsent('extended_support', true);
+stackSdk.reportErrorWithStack(stackReport, rawStack);
+await withFetch(async (url, { body }) => {
+  assert.ok(url.endsWith('/v1/logs'));
+  const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
+  assert.equal(records.length, 2);
+  const stackless = records.find(record => record.body.stringValue === 'error');
+  const enhanced = records.find(record => record.body.stringValue === 'error.stack');
+  assert.ok(stackless);
+  assert.ok(enhanced);
+  assert.equal(stackless.attributes.some(item => item.key === 'exception.stacktrace'), false);
+  assert.equal(enhanced.attributes.find(item => item.key === 'exception.stacktrace').value.stringValue,
+    'at importDocument (import.js:12:9)');
+  assert.equal(body.includes('private-filename'), false);
+  assert.equal(body.includes('/private/project'), false);
+  return ok();
+}, () => stackSdk.flush());
+await stackSdk.shutdown();
+
 // A partial response consumes that signal without replay; other signals finish.
 const partial = await create({ consent: { usage_aggregate: true, performance: true } });
 partial.action('search.submit');

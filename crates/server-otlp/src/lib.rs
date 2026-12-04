@@ -9,9 +9,10 @@ use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use telemetry_schema::{
-    diagnostic_otlp_severity, valid_metric_window, valid_span_histogram, validate_id, Category,
-    Event, Limits, Properties, Registry, COUNTER_WINDOW_EVENT, SCHEMA_VERSION,
-    SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
+    diagnostic_otlp_severity,
+    stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
+    valid_metric_window, valid_span_histogram, validate_id, Category, Event, Limits, Properties,
+    Registry, COUNTER_WINDOW_EVENT, SCHEMA_VERSION, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
 };
 use uuid::Uuid;
 
@@ -585,9 +586,9 @@ fn normalize_log(
         return None;
     };
     let timestamp = timestamp(&log.time_unix_nano)?;
-    let common = Common::from_attributes(log.attributes)?;
+    let common = Common::from_attributes(log.attributes, event_type == STACK_ERROR_EVENT)?;
     let expected_severity = match event_type.as_str() {
-        "error" => diagnostic_otlp_severity(&common.properties).ok()?,
+        "error" | STACK_ERROR_EVENT => diagnostic_otlp_severity(&common.properties).ok()?,
         "span" | "metric.increment" | COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT => return None,
         _ => (9, "INFO"),
     };
@@ -618,10 +619,10 @@ fn normalize_log(
         return None;
     }
     let delivery_key = Some(common.identity.event_id.as_bytes().to_vec());
-    let normalized_type = if event_type == "error" && matches!(log.severity_number, 9 | 13) {
-        "diagnostic"
-    } else {
-        &event_type
+    let normalized_type = match event_type.as_str() {
+        "error" if matches!(log.severity_number, 9 | 13) => "diagnostic",
+        STACK_ERROR_EVENT => "error",
+        _ => &event_type,
     };
     normalized(
         metadata,
@@ -774,7 +775,7 @@ fn normalize_span(
     let end = timestamp(&span.end_time_unix_nano)?;
     let trace_id = decode_hex::<16>(&span.trace_id)?;
     let span_id = decode_hex::<8>(&span.span_id)?;
-    let common = Common::from_attributes(span.attributes)?;
+    let common = Common::from_attributes(span.attributes, false)?;
     if span.kind != 1
         || start > end
         || validate_id(&span.name).is_err()
@@ -833,7 +834,7 @@ fn normalized(
 }
 
 impl Common {
-    fn from_attributes(input: Vec<Attribute>) -> Option<Self> {
+    fn from_attributes(input: Vec<Attribute>, stack_error: bool) -> Option<Self> {
         let mut attributes = attributes(input)?;
         let category = take_category(&mut attributes)?;
         let event_id = take_uuid(&mut attributes, "telemetry.event_id")?;
@@ -845,10 +846,21 @@ impl Common {
         if category != Category::UsageSession && (session_id.is_some() || workflow_id.is_some()) {
             return None;
         }
-        let properties = attributes
+        let stacktrace = if stack_error {
+            attributes.remove(OTLP_STACKTRACE_ATTRIBUTE)
+        } else {
+            None
+        };
+        let mut properties = attributes
             .into_iter()
             .map(|(key, value)| Some((key.strip_prefix("telemetry.property.")?.to_owned(), value)))
             .collect::<Option<Properties>>()?;
+        if stack_error && properties.contains_key(STACKTRACE_PROPERTY) {
+            return None;
+        }
+        if let Some(value) = stacktrace {
+            properties.insert(STACKTRACE_PROPERTY.to_owned(), value);
+        }
 
         Some(Self {
             category,
@@ -1464,6 +1476,76 @@ mod tests {
             IdentifierPolicy::new(misplaced).err(),
             Some(IdentifierPolicyError::UnknownIdentifierProperty)
         );
+    }
+
+    #[test]
+    fn extended_error_stack_is_validated_scoped_and_normalized() {
+        let stack = "at importDocument (import.js:12:8)";
+        let mut attributes = common("extended_support");
+        attributes.extend([
+            string_attribute("telemetry.property.code", "import.failed"),
+            string_attribute("telemetry.property.component", "documents"),
+            string_attribute("telemetry.property.operation", "import"),
+            string_attribute("telemetry.property.severity", "fatal"),
+            string_attribute("telemetry.property.recoverability", "unrecoverable"),
+            string_attribute(OTLP_STACKTRACE_ATTRIBUTE, stack),
+        ]);
+        let stack_error = json!({
+            "timeUnixNano": TIME,
+            "severityNumber": 24,
+            "severityText": "FATAL",
+            "body": {"stringValue": STACK_ERROR_EVENT},
+            "attributes": attributes,
+        });
+        let mut unsafe_stack = stack_error.clone();
+        let attributes = unsafe_stack["attributes"].as_array_mut().unwrap();
+        attributes.pop();
+        attributes.push(string_attribute(
+            OTLP_STACKTRACE_ATTRIBUTE,
+            "at f (/home/name/f.js:1)",
+        ));
+        let mut ordinary_error = stack_error.clone();
+        ordinary_error["body"]["stringValue"] = json!("error");
+        ordinary_error["attributes"][1] = string_attribute("telemetry.category", "diagnostics");
+        let mut wrong_label = stack_error.clone();
+        wrong_label["attributes"][3] =
+            string_attribute("telemetry.property.code", "different.code");
+        let mut prefixed_stack = stack_error.clone();
+        prefixed_stack["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(string_attribute("telemetry.property.stacktrace", stack));
+        let mut no_stack = stack_error.clone();
+        no_stack["attributes"].as_array_mut().unwrap().pop();
+        let body = json!({
+            "resourceLogs": [log_resource(APP, vec![
+                stack_error, unsafe_stack, ordinary_error, wrong_label, prefixed_stack, no_stack,
+            ])]
+        });
+        let policy = IdentifierPolicy::new(IdentifierVocabulary {
+            releases: vec!["1.0.0".to_owned()],
+            platforms: vec!["linux".to_owned()],
+            sdk_versions: vec!["0.1.0".to_owned()],
+            properties: BTreeMap::from([(
+                "error".to_owned(),
+                BTreeMap::from([
+                    ("code".to_owned(), vec!["import.failed".to_owned()]),
+                    ("component".to_owned(), vec!["documents".to_owned()]),
+                    ("operation".to_owned(), vec!["import".to_owned()]),
+                ]),
+            )]),
+            ..IdentifierVocabulary::default()
+        })
+        .unwrap();
+        let decoded =
+            decode_registered(Signal::Logs, APP, body.to_string().as_bytes(), &policy).unwrap();
+        assert_eq!(decoded.rejected, 4);
+        assert_eq!(decoded.records.len(), 2);
+        let document = payload(&decoded);
+        assert_eq!(document["event_type"], "error");
+        assert_eq!(document["category"], "extended_support");
+        assert_eq!(document["properties"]["stacktrace"], stack);
+        assert!(!decoded.records[1].payload.contains("stacktrace"));
     }
 
     #[test]

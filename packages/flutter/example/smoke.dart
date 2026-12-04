@@ -23,6 +23,27 @@ Future<void> main(List<String> arguments) async {
   });
   // With no exporter configured, successful flush proves no stale span queued.
   await sdk.flush();
+  const report = TelemetryErrorReport(
+    code: 'import.failed',
+    component: 'documents',
+    operation: 'import',
+  );
+  final stack = StackTrace.fromString(
+    '#0 parseDocument (/private/customer/parser.dart:18:4)',
+  );
+  await sdk.reportErrorWithStack(report, stack);
+  if ((await sdk.diagnostics())['queue_depth'] != 0) {
+    throw StateError('stack collected before opt-in');
+  }
+  await sdk.setConsent('extended_support', true);
+  await sdk.reportErrorWithStack(report, stack);
+  if ((await sdk.diagnostics())['queue_depth'] != 1) {
+    throw StateError('stack report was not queued');
+  }
+  await sdk.setConsent('extended_support', false);
+  if ((await sdk.diagnostics())['queue_depth'] != 0) {
+    throw StateError('queued stack survived consent withdrawal');
+  }
   var rejected = false;
   try {
     await sdk.command({'op': 'unknown'});

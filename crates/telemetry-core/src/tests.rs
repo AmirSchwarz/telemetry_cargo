@@ -119,6 +119,110 @@ fn structured_errors_use_diagnostic_consent_and_require_semantic_identifiers() {
     assert!(error.workflow_id.is_none());
 }
 
+#[test]
+fn handled_stack_reports_use_extended_support_and_remove_private_text_before_queueing() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let stack = "TypeError: private payload\n    at importDocument (/home/alice/doc.rs:15:4)";
+    sdk.report_error_with_stack(error_report(), stack).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    sdk.report_error_with_stack(error_report(), stack).unwrap();
+    sdk.set_consent(Category::ExtendedSupport, true).unwrap();
+    sdk.command(json!({
+        "op": "report_error_with_stack",
+        "report": {
+            "code": "import.failed",
+            "component": "documents",
+            "operation": "import",
+            "severity": "critical",
+            "recoverability": "recoverable",
+        },
+        "stacktrace": stack,
+    }))
+    .unwrap();
+
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 2);
+    let diagnostic = queued
+        .iter()
+        .find(|event| event.event_name == "error")
+        .unwrap();
+    assert!(!diagnostic.properties.contains_key(STACKTRACE_PROPERTY));
+    let extended = queued
+        .iter()
+        .find(|event| event.event_name == STACK_ERROR_EVENT)
+        .unwrap();
+    assert_eq!(extended.category, Category::ExtendedSupport);
+    assert_eq!(
+        extended.properties[STACKTRACE_PROPERTY],
+        "at importDocument (doc.rs:15:4)"
+    );
+    assert!(!serde_json::to_string(&queued).unwrap().contains("alice"));
+    assert!(!serde_json::to_string(&queued)
+        .unwrap()
+        .contains("private payload"));
+    assert!(sdk
+        .event(STACK_ERROR_EVENT, extended.properties.clone())
+        .is_err());
+    sdk.set_consent(Category::ExtendedSupport, false).unwrap();
+    let remaining = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(remaining.as_slice(), std::slice::from_ref(diagnostic));
+}
+
+#[test]
+fn recovered_crash_command_preserves_old_release_and_deduplicates_an_accepted_receipt() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let id = new_id();
+    let occurred_at = now_unix_ms() - 7_000;
+    let command = json!({
+        "op": "report_recovered_crash",
+        "report": {
+            "code": "app.uncaught",
+            "component": "app",
+            "operation": "process.run",
+            "severity": "fatal",
+            "recoverability": "unrecoverable",
+        },
+        "occurrence": {"app_id": "example.app", "event_id": id, "occurred_at": occurred_at, "app_version": "0.9.9"},
+    });
+    assert_eq!(
+        sdk.command(command.clone()).unwrap(),
+        json!({"queued": false})
+    );
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    sdk.set_consent(Category::ExtendedSupport, true).unwrap();
+    let mut invalid = command.clone();
+    invalid["report"]["severity"] = json!("error");
+    assert!(sdk.command(invalid).is_err());
+    let mut wrong_app = command.clone();
+    wrong_app["occurrence"]["app_id"] = json!("foreign.app");
+    assert_eq!(
+        sdk.command(wrong_app).unwrap_err(),
+        Error::InvalidInput("crash report belongs to another application")
+    );
+    let mut missing_app = command.clone();
+    missing_app["occurrence"]
+        .as_object_mut()
+        .unwrap()
+        .remove("app_id");
+    assert!(sdk.command(missing_app).is_err());
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+    assert_eq!(
+        sdk.command(command.clone()).unwrap(),
+        json!({"queued": true})
+    );
+    assert_eq!(sdk.command(command).unwrap(), json!({"queued": true}));
+    assert_eq!(sdk.diagnostics().accepted, 1);
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].event_name, STACK_ERROR_EVENT);
+    assert_eq!(queued[0].app_version, "0.9.9");
+    assert_eq!(queued[0].occurred_at, occurred_at);
+    assert_eq!(queued[0].event_id, id);
+    assert!(!queued[0].properties.contains_key(STACKTRACE_PROPERTY));
+}
+
 fn diagnostic_report(severity: DiagnosticSeverity) -> DiagnosticReport<'static> {
     DiagnosticReport {
         code: "import.status",

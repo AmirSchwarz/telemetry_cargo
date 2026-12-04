@@ -404,6 +404,7 @@ pub(crate) fn representative_event(
     fingerprint: Fingerprint,
     sequence: Option<i64>,
     through_ms: i64,
+    require_stack: bool,
 ) -> Result<EventPage, StatusCode> {
     let connection = open(database).map_err(unavailable)?;
     browse_retained(
@@ -419,9 +420,23 @@ pub(crate) fn representative_event(
             exact_sequence: sequence,
             limit: 1,
         },
-        |record| matches_filters(app, record, "", Some(fingerprint)),
+        |record| {
+            matches_filters(app, record, "", Some(fingerprint))
+                && (!require_stack || has_stack(record))
+        },
     )
     .map_err(unavailable)
+}
+
+pub(crate) fn has_stack(event: &RetainedEvent) -> bool {
+    serde_json::from_str::<Value>(&event.payload)
+        .ok()
+        .and_then(|payload| {
+            payload["properties"]["stacktrace"]
+                .as_str()
+                .map(|stack| !stack.is_empty())
+        })
+        .unwrap_or(false)
 }
 
 fn matches_filters(

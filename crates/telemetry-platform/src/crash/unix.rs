@@ -15,7 +15,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn start(directory: &Path) -> Result<(Self, PreviousExit), CrashMarkerError> {
-        let marker = open_locked(directory, true)?.ok_or(CrashMarkerError::InsecureMarker)?;
+        let marker = open_locked(directory, NAME, true)?.ok_or(CrashMarkerError::InsecureMarker)?;
         let previous = read_previous(&marker)?;
         marker.write_all_at(&RUNNING, 0)?;
         marker.set_len(RUNNING.len() as u64)?;
@@ -66,7 +66,7 @@ impl Drop for Session {
 }
 
 pub(super) fn discard_previous(directory: &Path) -> Result<(), CrashMarkerError> {
-    if let Some(marker) = open_locked(directory, false)? {
+    if let Some(marker) = open_locked(directory, NAME, false)? {
         clear_file(&marker)?;
     }
     Ok(())
@@ -106,7 +106,11 @@ fn clear_file(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-fn open_locked(directory: &Path, create: bool) -> Result<Option<File>, CrashMarkerError> {
+pub(super) fn open_locked(
+    directory: &Path,
+    name: &str,
+    create: bool,
+) -> Result<Option<File>, CrashMarkerError> {
     let dir = match fs::symlink_metadata(directory) {
         Ok(info) => info,
         Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -116,7 +120,7 @@ fn open_locked(directory: &Path, create: bool) -> Result<Option<File>, CrashMark
         return Err(CrashMarkerError::PrivateDirectoryRequired);
     }
 
-    let path = directory.join(NAME);
+    let path = directory.join(name);
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     let created = if create {

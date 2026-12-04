@@ -65,6 +65,9 @@ export class BrowserTelemetry {
   registerEvent(definition) { this.#command('register_event', { definition }); }
   action(id, { result = 'success' } = {}) { this.#command('action', { id, result }); }
   captureError(code, message = '') { this.#command('capture_error', { code, message }); }
+  reportErrorWithStack(report, stacktrace) {
+    this.#command('report_error_with_stack', { report, stacktrace });
+  }
   increment(name, amount = 1) { this.#command('increment', { name, amount }); }
   diagnostics() { return this.#command('diagnostics'); }
   capabilities() { return { ...this.#command('capabilities'), export_protocol: this.#protocol }; }

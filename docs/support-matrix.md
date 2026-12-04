@@ -10,6 +10,8 @@ Version 0.1 is an unpublished, source-built SDK. Capability discovery describes 
 | Node.js | napi-rs addon and ESM wrapper | Source-built addon. Initialization and every public method dispatch native work asynchronously and return promises. No published platform binaries. |
 | Go | cgo wrapper over the C ABI | Requires cgo, a C toolchain and a matching native library. Pure-Go fallback is not implemented. |
 | Dart/native Flutter | `dart:ffi` wrapper over the C ABI | Requires a matching native library. Application supplies lifecycle and screen events. Mobile binary packaging and automatic Flutter lifecycle plugins are not provided. |
+| Kotlin/JVM and Android | Kotlin wrapper over JNI and the C ABI | Source integration. Explicit JVM uncaught-exception capture can use a private crash record for next-launch recovery. Android needs a native build for each target ABI. |
+| Swift and SwiftUI | SwiftPM wrapper over the C ABI | Source integration. Accepts handled stacks and symbolized reports from a host-owned crash collector. Requires an Apple-target native library. |
 | Browser | wasm-bindgen subset and JavaScript adapter | Shared schema/privacy/queue logic, memory queue and explicit JSON export. Session/lifecycle, screen/workflow tracking, SQLite, OS process metrics, IndexedDB and native aggregation commands are unavailable. |
 
 ## Shared native behavior
@@ -28,13 +30,21 @@ Lifecycle flags come from the application's UI framework. Running, foreground/vi
 
 The `telemetry-platform` crate's optional `process-metrics` feature reads Linux current-process RSS and cumulative CPU clock ticks. CPU ticks are not CPU percent or seconds; converting them requires the host's clock-tick rate. No automatic sampling is installed. CPU utilization, GPU, energy, native crash dumps and automatic window detection are unsupported.
 
+### Stack traces and crash reports
+
+Enable `extended_support` to queue and send stack-bearing error reports. The SDK keeps up to 32 sanitized frames and 4 KiB per stack. It drops exception messages, argument values, absolute paths and raw addresses, and keeps recognizable symbols and source file basenames with line numbers. The OTLP log uses `exception.stacktrace`. The admin error report shows the stack from a matching retained occurrence, and grouping continues to use the registered error code, component, and grouping key.
+
+The server uses the same `error` vocabulary for stack-bearing and ordinary diagnostics. Include the code, component, operation, and app releases needed by the apps you run, including previous releases for crash reports that arrive after an update. Upgrade the receiver before sending the new event format.
+
+The original Unix crash marker records exit state. The opt-in Rust recovery path handles observed panics that survive an unclean exit, and the Kotlin integration handles JVM uncaught exceptions. These paths save a bounded private report and make it available for retry on the next launch. Swift and Flutter can submit reports recovered by an application or platform crash collector. Native fatal signal unwinding, symbolication and minidumps remain outside these integrations.
+
 ## Platform validation and remaining limits
 
 The server, local DuckDB analysis and read-only MCP aggregates are available in this repository. See the [validation report](validation.md) for synthetic recovery, native Linux and Windows 11 runs, Android emulator and Chromium browser evidence. macOS and iOS runtime validation remain open.
 
 - Production deployment, hosted collector/ClickStack persistence and target VPS performance remain unverified.
 - Signed releases, published packages, complete OS/architecture build matrices, mobile store distribution or measured battery/performance budgets.
-- The optional Unix marker distinguishes observed Rust panics from otherwise unclean exits. Native fatal signal handlers, partial-session restoration, minidumps and encrypted persistence remain unavailable.
+- Partial-session restoration and encrypted persistence remain unavailable.
 - Pure-Go collection without cgo, automatic Flutter plugin instrumentation or browser IndexedDB persistence.
 - A guarantee that termination, page close or mobile suspension uploads pending events.
 

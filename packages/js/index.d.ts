@@ -19,6 +19,13 @@ export interface Config {
 export interface Diagnostics { queue_depth: number; queued_bytes: number; [key: string]: unknown; }
 export interface Capabilities { binding: string; [key: string]: unknown; }
 export interface EventDefinition { name: string; category: Category; properties: Record<string, unknown>; }
+export interface ErrorReport {
+  code: string;
+  component: string;
+  operation: string;
+  severity: 'error' | 'critical' | 'fatal';
+  recoverability: 'unknown' | 'recoverable' | 'unrecoverable';
+}
 export declare function createTelemetry(config: Config): Promise<Telemetry>;
 export declare class Telemetry {
   private constructor();
@@ -27,6 +34,7 @@ export declare class Telemetry {
   registerEvent(definition: EventDefinition): Promise<void>;
   action(id: string, options?: { result?: ActionResult }): Promise<void>;
   captureError(code: string, message?: string): Promise<void>;
+  reportErrorWithStack(report: ErrorReport, stacktrace: string): Promise<void>;
   increment(name: string, amount?: number): Promise<void>;
   screenEnter(id: string): Promise<void>;
   screenLeave(id: string): Promise<void>;

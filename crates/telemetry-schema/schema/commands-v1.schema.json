@@ -75,6 +75,38 @@
     },
     {
       "properties": {
+        "op": {"const": "report_error_with_stack"},
+        "report": {"$ref": "#/$defs/error_report"},
+        "stacktrace": {"type": "string"}
+      },
+      "required": ["report", "stacktrace"]
+    },
+    {
+      "properties": {
+        "op": {"const": "report_recovered_crash"},
+        "report": {
+          "allOf": [
+            {"$ref": "#/$defs/error_report"},
+            {"properties": {"severity": {"const": "fatal"}}}
+          ]
+        },
+        "stacktrace": {"type": ["string", "null"]},
+        "occurrence": {
+          "type": "object",
+          "properties": {
+            "app_id": {"type": "string"},
+            "event_id": {"type": "string", "format": "uuid"},
+            "occurred_at": {"type": "integer", "minimum": 1},
+            "app_version": {"type": "string"}
+          },
+          "required": ["app_id", "event_id", "occurred_at", "app_version"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["report", "occurrence"]
+    },
+    {
+      "properties": {
         "op": {"const": "report_grouped_error"},
         "key": {"type": "string"},
         "report": {"$ref": "#/$defs/error_report"}
@@ -256,7 +288,7 @@
     "property_rule": {
       "oneOf": [
         {
-          "enum": ["identifier", "number", "boolean", "redacted_text"]
+          "enum": ["identifier", "number", "boolean", "redacted_text", "stack_trace"]
         },
         {
           "type": "object",

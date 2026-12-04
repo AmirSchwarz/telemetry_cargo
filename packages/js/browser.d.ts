@@ -1,4 +1,4 @@
-import type { ActionResult, Capabilities, Category, Diagnostics, EventDefinition, ExportProtocol, Limits, QueueConfig } from './index.js';
+import type { ActionResult, Capabilities, Category, Diagnostics, ErrorReport, EventDefinition, ExportProtocol, Limits, QueueConfig } from './index.js';
 export interface BrowserConfig {
   app_id: string; app_version: string;
   endpoint?: string | null; ingestion_token?: string | null;
@@ -17,6 +17,7 @@ export declare class BrowserTelemetry {
   registerEvent(definition: EventDefinition): void;
   action(id: string, options?: { result?: ActionResult }): void;
   captureError(code: string, message?: string): void;
+  reportErrorWithStack(report: ErrorReport, stacktrace: string): void;
   increment(name: string, amount?: number): void;
   span(name: string): () => void;
   diagnostics(): Diagnostics;

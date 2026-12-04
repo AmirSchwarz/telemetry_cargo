@@ -1,0 +1,5 @@
+module CTelemetry [system] {
+    header "telemetry.h"
+    link "telemetry_ffi"
+    export *
+}
