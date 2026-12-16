@@ -3,7 +3,6 @@ use axum::response::Html;
 
 #[derive(Clone)]
 pub struct SourceOffer {
-    href: String,
     revision: HeaderValue,
     link: HeaderValue,
 }
@@ -32,7 +31,6 @@ impl SourceOffer {
         .map_err(|_| "invalid source Link header")?;
         let revision = HeaderValue::from_str(revision).map_err(|_| "invalid source revision")?;
         Ok(Self {
-            href: url.replace('&', "&amp;").replace('\'', "&#39;"),
             revision,
             link,
         })
@@ -40,11 +38,21 @@ impl SourceOffer {
 
     pub fn page(&self) -> Html<String> {
         Html(format!(
-            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
-             <title>Telemetry server</title><main><h1>Telemetry server</h1>\
-             <p><a href=\"{}\">Download corresponding source</a></p>\
-             <p>Source revision <code>{}</code></p></main></html>",
-            self.href,
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <title>Telemetry server</title><style>\
+             body {{ margin: 0; background: #f3f5f9; color: #172033; font: 16px/1.5 system-ui, sans-serif; }}\
+             main {{ max-width: 38rem; margin: 10vh auto; padding: 2rem; background: white; \
+             border: 1px solid #dce2ec; border-radius: 12px; }}\
+             h1 {{ margin-top: 0; }} a {{ color: #2459b3; }}\
+             code {{ overflow-wrap: anywhere; }}\
+             @media (max-width: 44rem) {{ main {{ margin: 2rem 1rem; }} }}\
+             </style></head><body><main><h1>Telemetry server</h1>\
+             <p><a href=\"https://github.com/AmirSchwarz/telemetry_cargo/tree/{}\">View source on GitHub</a></p>\
+             <p>Source revision <code>{}</code></p></main></body></html>",
+            self.revision
+                .to_str()
+                .expect("validated hexadecimal revision"),
             self.revision
                 .to_str()
                 .expect("validated hexadecimal revision"),
@@ -80,7 +88,9 @@ mod tests {
     #[test]
     fn source_metadata_is_safe_for_html_and_headers() {
         let offer = SourceOffer::new("https://example.test/source?a=1&b=2", REVISION).unwrap();
-        assert!(offer.page().0.contains("a=1&amp;b=2"));
+        assert!(offer.page().0.contains(&format!(
+            "https://github.com/AmirSchwarz/telemetry_cargo/tree/{REVISION}"
+        )));
         let mut headers = axum::http::HeaderMap::new();
         offer.add_headers(&mut headers);
         assert!(headers["link"].to_str().unwrap().contains("a=1&b=2"));
