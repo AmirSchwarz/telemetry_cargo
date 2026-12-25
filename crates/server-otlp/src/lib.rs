@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use telemetry_schema::{
     diagnostic_otlp_severity,
-    log::LOG_EVENT,
+    log::{LOG_EVENT, LOG_STACK_EVENT},
     stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
     valid_metric_window, valid_span_histogram, validate_id, Category, Event, Limits, Properties,
     Registry, COUNTER_WINDOW_EVENT, SCHEMA_VERSION, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
@@ -587,9 +587,12 @@ fn normalize_log(
         return None;
     };
     let timestamp = timestamp(&log.time_unix_nano)?;
-    let common = Common::from_attributes(log.attributes, event_type == STACK_ERROR_EVENT)?;
+    let common = Common::from_attributes(
+        log.attributes,
+        matches!(event_type.as_str(), STACK_ERROR_EVENT | LOG_STACK_EVENT),
+    )?;
     let expected_severity = match event_type.as_str() {
-        "error" | STACK_ERROR_EVENT | LOG_EVENT => {
+        "error" | STACK_ERROR_EVENT | LOG_EVENT | LOG_STACK_EVENT => {
             diagnostic_otlp_severity(&common.properties).ok()?
         }
         "span" | "metric.increment" | COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT => return None,
@@ -625,6 +628,7 @@ fn normalize_log(
     let normalized_type = match event_type.as_str() {
         "error" if matches!(log.severity_number, 9 | 13) => "diagnostic",
         STACK_ERROR_EVENT => "error",
+        LOG_STACK_EVENT => LOG_EVENT,
         _ => &event_type,
     };
     normalized(
@@ -1777,6 +1781,99 @@ mod tests {
             "log".to_owned(),
             BTreeMap::from([("message".to_owned(), vec!["anything".to_owned()])]),
         );
+        assert_eq!(
+            IdentifierPolicy::new(listed).err(),
+            Some(IdentifierPolicyError::UnknownIdentifierProperty)
+        );
+    }
+
+    #[test]
+    fn log_with_stack_and_info_fields_is_stored_as_a_log_entry() {
+        let stack = "at moveCursor (editor.js:12:8)";
+        let entry = |event: &str, category: &str, stack: Option<&str>| {
+            let mut attributes = common(category);
+            attributes.extend([
+                string_attribute("telemetry.property.code", "question.reported"),
+                string_attribute("telemetry.property.component", "quiz"),
+                string_attribute("telemetry.property.operation", "report"),
+                string_attribute("telemetry.property.severity", "warn"),
+                string_attribute("telemetry.property.recoverability", "unknown"),
+                string_attribute("telemetry.property.info.cursor_position", "120,340"),
+                json!({"key": "telemetry.property.info.system_usage", "value": {"doubleValue": 0.42}}),
+                json!({"key": "telemetry.property.info.focused", "value": {"boolValue": true}}),
+            ]);
+            if let Some(stack) = stack {
+                attributes.push(string_attribute(OTLP_STACKTRACE_ATTRIBUTE, stack));
+            }
+            json!({
+                "timeUnixNano": TIME,
+                "severityNumber": 13,
+                "severityText": "WARN",
+                "body": {"stringValue": event},
+                "attributes": attributes,
+            })
+        };
+        let mut padded_info = entry(LOG_EVENT, "diagnostics", None);
+        padded_info["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(string_attribute(
+                "telemetry.property.info.window",
+                " padded ",
+            ));
+        let mut unknown_field = entry(LOG_EVENT, "diagnostics", None);
+        unknown_field["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(string_attribute(
+                "telemetry.property.cursor_position",
+                "1,2",
+            ));
+        let body = json!({
+            "resourceLogs": [log_resource(APP, vec![
+                entry(LOG_STACK_EVENT, "extended_support", Some(stack)),
+                entry(LOG_EVENT, "diagnostics", None),
+                entry(LOG_STACK_EVENT, "extended_support", Some("at f (/home/name/f.js:1)")),
+                entry(LOG_EVENT, "diagnostics", Some(stack)),
+                padded_info,
+                unknown_field,
+            ])]
+        });
+        let policy = IdentifierPolicy::new(IdentifierVocabulary {
+            releases: vec!["1.0.0".to_owned()],
+            platforms: vec!["linux".to_owned()],
+            sdk_versions: vec!["0.1.0".to_owned()],
+            properties: BTreeMap::from([(
+                "log".to_owned(),
+                BTreeMap::from([
+                    ("code".to_owned(), vec!["question.reported".to_owned()]),
+                    ("component".to_owned(), vec!["quiz".to_owned()]),
+                    ("operation".to_owned(), vec!["report".to_owned()]),
+                ]),
+            )]),
+            ..IdentifierVocabulary::default()
+        })
+        .unwrap();
+        let decoded =
+            decode_registered(Signal::Logs, APP, body.to_string().as_bytes(), &policy).unwrap();
+        assert_eq!(decoded.rejected, 4);
+        assert_eq!(decoded.records.len(), 2);
+        let value: Value = serde_json::from_str(&decoded.records[0].payload).unwrap();
+        assert_eq!(value["event_type"], "log");
+        assert_eq!(value["category"], "extended_support");
+        assert_eq!(value["properties"]["stacktrace"], stack);
+        assert_eq!(value["properties"]["info.cursor_position"], "120,340");
+        assert_eq!(value["properties"]["info.system_usage"], 0.42);
+        assert_eq!(value["properties"]["info.focused"], true);
+        let value: Value = serde_json::from_str(&decoded.records[1].payload).unwrap();
+        assert_eq!(value["event_type"], "log");
+        assert!(value["properties"].get("stacktrace").is_none());
+
+        // The stack variant has no vocabulary of its own.
+        let mut listed = IdentifierVocabulary::default();
+        listed
+            .properties
+            .insert(LOG_STACK_EVENT.to_owned(), BTreeMap::new());
         assert_eq!(
             IdentifierPolicy::new(listed).err(),
             Some(IdentifierPolicyError::UnknownIdentifierProperty)

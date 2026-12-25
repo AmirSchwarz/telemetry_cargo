@@ -68,8 +68,13 @@ export class BrowserTelemetry {
   reportErrorWithStack(report, stacktrace) {
     this.#command('report_error_with_stack', { report, stacktrace });
   }
-  log(report, { message } = {}) {
-    this.#command('log', { report, ...(message === undefined ? {} : { message }) });
+  log(report, { message, info, stacktrace } = {}) {
+    this.#command('log', {
+      report,
+      ...(message === undefined ? {} : { message }),
+      ...(info === undefined ? {} : { info }),
+      ...(stacktrace === undefined ? {} : { stacktrace }),
+    });
   }
   increment(name, amount = 1) { this.#command('increment', { name, amount }); }
   diagnostics() { return this.#command('diagnostics'); }

@@ -18,8 +18,8 @@ export declare class BrowserTelemetry {
   action(id: string, options?: { result?: ActionResult }): void;
   captureError(code: string, message?: string): void;
   reportErrorWithStack(report: ErrorReport, stacktrace: string): void;
-  /** `message` is sent as written, up to 500 characters. */
-  log(report: LogReport, options?: { message?: string }): void;
+  /** `message` and text in `info` are sent as written, up to 500 characters each. `stacktrace` needs extended support consent. */
+  log(report: LogReport, options?: { message?: string; info?: Record<string, string | number | boolean>; stacktrace?: string }): void;
   increment(name: string, amount?: number): void;
   span(name: string): () => void;
   diagnostics(): Diagnostics;

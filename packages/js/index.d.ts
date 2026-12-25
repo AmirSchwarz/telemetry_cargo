@@ -33,8 +33,14 @@ export interface LogReport {
   severity: 'info' | 'warn' | 'error' | 'critical' | 'fatal';
   recoverability: 'unknown' | 'recoverable' | 'unrecoverable';
 }
-/** `message` is sent as written, up to 500 characters. Grouping keys and context pairs must be registered first. */
-export interface LogOptions { message?: string; groupingKey?: string; context?: { key: string; value: string }; }
+/**
+ * `message` is sent as written, up to 500 characters. Grouping keys and context pairs must be registered first.
+ * `info` holds up to 16 detail fields, sent as `info.<name>`. `stacktrace` is sent only with extended support consent.
+ */
+export interface LogOptions {
+  message?: string; groupingKey?: string; context?: { key: string; value: string };
+  info?: Record<string, string | number | boolean>; stacktrace?: string;
+}
 export declare function createTelemetry(config: Config): Promise<Telemetry>;
 export declare class Telemetry {
   private constructor();

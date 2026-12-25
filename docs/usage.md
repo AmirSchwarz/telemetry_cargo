@@ -30,9 +30,14 @@ Use the `log` event for an entry that is not an error report: a status line, a w
 
 A log entry can also carry a `message`. This is the only free text the SDK exports. It is trimmed, CRLF becomes LF, and it is rejected when empty, longer than 500 characters, or when it contains a control character other than a line feed or tab. The text is sent as written, so pass only text the user chose to send or that the application wrote itself. See [privacy](privacy.md#allowed-data).
 
+A log entry can carry up to 16 detail fields, such as the cursor position or system usage at that moment. Pass them as `info`; each is exported as `info.<name>`, for example `info.cursor_position` and `info.system_usage`. A value is a number, a boolean, or text with the same rules as the message. The names are free: they need no registration in the SDK or in the server vocabulary.
+
+A log entry can also carry a stack trace. As for errors, the stack is sanitized to function symbols, file basenames and line numbers, and it is sent only while `extended_support` consent is enabled. The entry then travels as the `log.stack` event and the server stores it as a `log` entry with a `stacktrace` field. Without that consent the same call queues the entry without the stack under `diagnostics` consent.
+
 Log entries are not sampled and never open an error group or an alert. Read them on the admin Events page or through the events API.
 
 ```rust
+use serde_json::json;
 use telemetry_rust::{LogReport, LogSeverity, Recoverability};
 
 sdk.log(LogReport {
@@ -44,6 +49,11 @@ sdk.log(LogReport {
     message: Some("The answer key for question 12 is wrong."),
     grouping_key: None,
     context: None,
+    info: &[
+        ("cursor_position", json!("120,340")),
+        ("system_usage", json!(0.42)),
+    ],
+    stacktrace: Some(&std::backtrace::Backtrace::force_capture().to_string()),
 })?;
 ```
 
@@ -62,11 +72,13 @@ Every binding accepts the same entry as a JSON command:
   "message": "The answer key for question 12 is wrong.",
   "grouping_key": "wrong-answer",
   "context_key": "media",
-  "context_value": "pdf"
+  "context_value": "pdf",
+  "info": {"cursor_position": "120,340", "system_usage": 0.42},
+  "stacktrace": "at reportQuestion (quiz.js:42:7)"
 }
 ```
 
-`message`, `grouping_key` and the context pair are optional. Python (`log`), Go (`Log`), Dart (`log`), Node.js (`log`) and browser JavaScript (`log`) have wrappers. Kotlin and Swift send the JSON command through `command`. The browser build accepts the report and the message only.
+`message`, `grouping_key`, the context pair, `info` and `stacktrace` are optional. Python (`log`), Go (`Log`), Dart (`log`), Node.js (`log`) and browser JavaScript (`log`) have wrappers. Kotlin and Swift send the JSON command through `command`. The browser build accepts the report, the message, `info` and `stacktrace`, without a grouping key or context pair.
 
 The server accepts a log entry only when the app's vocabulary lists its code, component and operation under `log`, for example `"properties": {"log": {"code": ["question.reported"], "component": ["quiz"], "operation": ["report"]}}`. A grouping key is listed the same way, and a context pair under `error_context`. Upgrade the server before an app sends log entries: an older server rejects them.
 

@@ -7,8 +7,10 @@ use std::{
 
 use serde::Deserialize;
 use telemetry_schema::{
-    error_context, log::LOG_EVENT, stack::STACK_ERROR_EVENT, validate_id, Event, PropertyRule,
-    Registry,
+    error_context,
+    log::{is_log_event, LOG_EVENT, LOG_STACK_EVENT},
+    stack::STACK_ERROR_EVENT,
+    validate_id, Event, PropertyRule, Registry,
 };
 
 use crate::{valid_version, Metadata};
@@ -86,7 +88,7 @@ impl IdentifierPolicy {
         let registry = Registry::default();
         let mut properties = BTreeMap::new();
         for (event, configured) in vocabulary.properties {
-            if event == STACK_ERROR_EVENT {
+            if event == STACK_ERROR_EVENT || event == LOG_STACK_EVENT {
                 return Err(IdentifierPolicyError::UnknownIdentifierProperty);
             }
             let definition = registry
@@ -138,7 +140,8 @@ impl IdentifierPolicy {
         let is_error = matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT);
         // A log entry carries the same optional context pair as an error, and
         // the pair is authorized by the same application vocabulary.
-        let contextual = is_error || event.event_name == LOG_EVENT;
+        let is_log = is_log_event(&event.event_name);
+        let contextual = is_error || is_log;
         if contextual {
             let Ok(context) = error_context(&event.properties) else {
                 return false;
@@ -151,9 +154,14 @@ impl IdentifierPolicy {
                 return false;
             }
         }
-        let labels = self
-            .properties
-            .get(if is_error { "error" } else { &event.event_name });
+        let labels = self.properties.get(if is_error {
+            "error"
+        } else if is_log {
+            // Entries with a stack use the same vocabulary as plain ones.
+            LOG_EVENT
+        } else {
+            &event.event_name
+        });
         event.properties.iter().all(|(property, value)| {
             if (contextual && matches!(property.as_str(), "context_key" | "context_value"))
                 || definition.properties.get(property) != Some(&PropertyRule::Identifier)

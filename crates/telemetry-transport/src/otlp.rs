@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use telemetry_schema::{
     diagnostic_otlp_severity,
-    log::LOG_EVENT,
+    log::{is_log_event, LOG_STACK_EVENT},
     stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
     validate_envelope, Category, Event, Limits, Registry, WindowMetric, COUNTER_WINDOW_EVENT,
     SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
@@ -304,18 +304,21 @@ fn metric_window(
 }
 
 fn log(event: &Event, timestamp: u64) -> Result<Value, TransportError> {
-    let (severity_number, severity_text) = if matches!(
-        event.event_name.as_str(),
-        "error" | STACK_ERROR_EVENT | LOG_EVENT
-    ) {
-        diagnostic_otlp_severity(&event.properties)
-            .map_err(|_| invalid("invalid structured diagnostic severity"))?
-    } else {
-        (9, "INFO")
-    };
+    let (severity_number, severity_text) =
+        if matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT)
+            || is_log_event(&event.event_name)
+        {
+            diagnostic_otlp_severity(&event.properties)
+                .map_err(|_| invalid("invalid structured diagnostic severity"))?
+        } else {
+            (9, "INFO")
+        };
     let mut attributes = common_attributes(event);
     for (key, value) in &event.properties {
-        let attribute_name = if event.event_name == STACK_ERROR_EVENT && key == STACKTRACE_PROPERTY
+        let attribute_name = if matches!(
+            event.event_name.as_str(),
+            STACK_ERROR_EVENT | LOG_STACK_EVENT
+        ) && key == STACKTRACE_PROPERTY
         {
             OTLP_STACKTRACE_ATTRIBUTE.to_owned()
         } else {
@@ -461,7 +464,7 @@ fn charge(budget: &mut Budget, value: &impl Serialize) -> Result<(), TransportEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use telemetry_schema::{new_id, Properties};
+    use telemetry_schema::{log::LOG_EVENT, new_id, Properties};
 
     fn event(name: &str, category: Category, properties: Value) -> Event {
         Event {
@@ -1130,5 +1133,55 @@ mod tests {
         let mut untyped = log("info");
         untyped.properties.remove("severity");
         assert!(otlp_requests(&[untyped]).is_err());
+    }
+
+    #[test]
+    fn log_with_stack_exports_info_fields_and_the_standard_stack_attribute() {
+        let stack = "at moveCursor (editor.js:12:8)";
+        let entry = event(
+            LOG_STACK_EVENT,
+            Category::ExtendedSupport,
+            json!({
+                "code": "editor.state",
+                "component": "editor",
+                "operation": "move",
+                "severity": "warn",
+                "recoverability": "recoverable",
+                "info.cursor_position": "120,340",
+                "info.system_usage": 0.42,
+                "stacktrace": stack,
+            }),
+        );
+        let requests = otlp_requests(std::slice::from_ref(&entry)).unwrap();
+        let log = &requests[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+        assert_eq!(log["body"]["stringValue"], LOG_STACK_EVENT);
+        assert_eq!(log["severityNumber"], 13);
+        assert_eq!(
+            attribute_value(&log["attributes"], OTLP_STACKTRACE_ATTRIBUTE)["stringValue"],
+            stack
+        );
+        assert_eq!(
+            attribute_value(
+                &log["attributes"],
+                "telemetry.property.info.cursor_position"
+            )["stringValue"],
+            "120,340"
+        );
+        assert_eq!(
+            attribute_value(&log["attributes"], "telemetry.property.info.system_usage")
+                ["doubleValue"],
+            0.42
+        );
+
+        let mut unsafe_stack = entry.clone();
+        unsafe_stack
+            .properties
+            .insert("stacktrace".to_owned(), json!("at f (/home/name/f.js:1)"));
+        assert!(otlp_requests(&[unsafe_stack]).is_err());
+        let mut nested = entry;
+        nested
+            .properties
+            .insert("info.window".to_owned(), json!(" padded "));
+        assert!(otlp_requests(&[nested]).is_err());
     }
 }

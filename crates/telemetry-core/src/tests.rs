@@ -1314,6 +1314,8 @@ fn log_report() -> LogReport<'static> {
         message: None,
         grouping_key: None,
         context: None,
+        info: &[],
+        stacktrace: None,
     }
 }
 
@@ -1484,4 +1486,114 @@ fn free_text_cannot_be_registered_on_application_events() {
             properties: BTreeMap::from([("message".to_owned(), PropertyRule::Text)]),
         })
         .is_err());
+}
+
+#[test]
+fn general_log_carries_info_fields_and_a_stack_with_extended_support() {
+    let sdk = Telemetry::init(config()).unwrap();
+    let info = [
+        ("cursor_position", json!(" 120,340 ")),
+        ("system_usage", json!(0.42)),
+        ("focused", json!(true)),
+    ];
+    let stack = "Error: private payload\n    at moveCursor (/home/alice/editor.js:15:4)";
+    let report = LogReport {
+        message: Some("Cursor jumped"),
+        info: &info,
+        stacktrace: Some(stack),
+        ..log_report()
+    };
+    // No consent: nothing is queued.
+    sdk.log(report).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    // Diagnostics only: the entry is queued without the stack.
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    sdk.log(report).unwrap();
+    // Extended support: the stack is sanitized and sent with the entry.
+    sdk.set_consent(Category::ExtendedSupport, true).unwrap();
+    sdk.log(report).unwrap();
+    sdk.command(json!({
+        "op": "log",
+        "report": {
+            "code": "question.reported",
+            "component": "quiz",
+            "operation": "report",
+            "severity": "error",
+            "recoverability": "unknown"
+        },
+        "info": {"cursor_position": "1,2", "system_usage": 0.9},
+        "stacktrace": stack
+    }))
+    .unwrap();
+
+    for invalid in [json!(null), json!([1, 2]), json!({"x": 1}), json!("")] {
+        assert_eq!(
+            sdk.log(LogReport {
+                info: &[("cursor_position", invalid)],
+                ..log_report()
+            }),
+            Err(Error::InvalidInput("invalid log info field"))
+        );
+    }
+    assert!(sdk
+        .log(LogReport {
+            info: &[("cursor position", json!(1))],
+            ..log_report()
+        })
+        .is_err());
+    let many: Vec<(String, Value)> = (0..17).map(|i| (format!("f{i}"), json!(i))).collect();
+    let many: Vec<(&str, Value)> = many.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    assert!(sdk
+        .log(LogReport {
+            info: &many,
+            ..log_report()
+        })
+        .is_err());
+    sdk.log(LogReport {
+        info: &many[..16],
+        ..log_report()
+    })
+    .unwrap();
+
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 4);
+    let plain = queued
+        .iter()
+        .find(|e| e.event_name == "log" && e.properties.contains_key("message"))
+        .unwrap();
+    assert_eq!(plain.category, Category::Diagnostics);
+    assert!(!plain.properties.contains_key("stacktrace"));
+    assert_eq!(plain.properties["info.cursor_position"], "120,340");
+    assert_eq!(plain.properties["info.system_usage"], 0.42);
+    assert_eq!(plain.properties["info.focused"], true);
+    let stacked: Vec<_> = queued
+        .iter()
+        .filter(|e| e.event_name == "log.stack")
+        .collect();
+    assert_eq!(stacked.len(), 2);
+    for entry in &stacked {
+        assert_eq!(entry.category, Category::ExtendedSupport);
+        assert_eq!(
+            entry.properties["stacktrace"],
+            "at moveCursor (editor.js:15:4)"
+        );
+    }
+    assert_eq!(stacked[1].properties["info.system_usage"], 0.9);
+
+    // The generic entry point cannot send the stack variant, and info fields
+    // exist only on log entries.
+    assert!(sdk
+        .event("log.stack", stacked[0].properties.clone())
+        .is_err());
+    assert!(sdk
+        .event(
+            "error",
+            props([("code", json!("a.b")), ("info.x", json!(1))])
+        )
+        .is_err());
+
+    // Withdrawing extended support removes the entries that carry a stack.
+    sdk.set_consent(Category::ExtendedSupport, false).unwrap();
+    assert_eq!(sdk.diagnostics().queue_depth, 2);
 }

@@ -36,7 +36,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use telemetry_privacy::PrivacyGate;
 use telemetry_queue::{EventQueue, MemoryQueue};
-use telemetry_schema::log::{normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY};
+use telemetry_schema::log::{
+    info_properties, is_log_event, normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY,
+    LOG_STACK_EVENT,
+};
 use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{error_context, new_id, now_unix_ms, validate_id, Registry};
 
@@ -147,6 +150,13 @@ pub struct LogReport<'a> {
     pub message: Option<&'a str>,
     pub grouping_key: Option<&'a str>,
     pub context: Option<(&'a str, &'a str)>,
+    /// Detail fields exported as `info.<name>`, for example
+    /// `("cursor_position", json!("120,340"))`. At most 16. A value is a
+    /// number, a boolean, or text with the same rules as `message`.
+    pub info: &'a [(&'a str, Value)],
+    /// A stack captured where the entry was written. It is sanitized like an
+    /// error stack and sent only with Extended Support consent.
+    pub stacktrace: Option<&'a str>,
 }
 
 /// A diagnostic below Error with fixed, application-defined labels.
@@ -314,7 +324,7 @@ impl State {
             self.diagnostics.denied = self.diagnostics.denied.saturating_add(1);
             return Ok(());
         }
-        if name == "error" || name == LOG_EVENT {
+        if name == "error" || is_log_event(name) {
             if properties.get("grouping_key").is_some_and(|value| {
                 value
                     .as_str()
@@ -819,7 +829,7 @@ impl Telemetry {
     pub fn event(&self, name: &str, properties: Properties) -> Result<(), Error> {
         let mut state = self.state()?;
         state.open()?;
-        if name == STACK_ERROR_EVENT {
+        if name == STACK_ERROR_EVENT || name == LOG_STACK_EVENT {
             return Err(Error::InvalidInput(
                 "use the structured stack reporting API",
             ));
@@ -977,10 +987,20 @@ impl Telemetry {
 
     /// Queues a general log entry after diagnostic consent is granted.
     /// Log entries are not sampled. A grouping key or context pair must be
-    /// registered first, as for structured errors.
+    /// registered first, as for structured errors. A supplied stack is sent
+    /// only while Extended Support consent is enabled; otherwise the entry is
+    /// queued without it under diagnostic consent.
     pub fn log(&self, report: LogReport<'_>) -> Result<(), Error> {
         let mut state = self.state()?;
-        if !state.eligible(Category::Diagnostics)? {
+        state.open()?;
+        let with_stack =
+            report.stacktrace.is_some() && state.gate.enabled(Category::ExtendedSupport);
+        let (name, category) = if with_stack {
+            (LOG_STACK_EVENT, Category::ExtendedSupport)
+        } else {
+            (LOG_EVENT, Category::Diagnostics)
+        };
+        if !state.eligible(category)? {
             return Ok(());
         }
         let mut properties = diagnostic_properties(
@@ -1002,7 +1022,16 @@ impl Telemetry {
             properties.insert("context_key".to_owned(), json!(key));
             properties.insert("context_value".to_owned(), json!(value));
         }
-        state.emit(LOG_EVENT, properties, None)
+        properties.extend(
+            info_properties(report.info.iter().map(|(name, value)| (*name, value)))
+                .ok_or(Error::InvalidInput("invalid log info field"))?,
+        );
+        if with_stack {
+            if let Some(frames) = report.stacktrace.and_then(sanitize_stack) {
+                properties.insert(STACKTRACE_PROPERTY.to_owned(), Value::String(frames));
+            }
+        }
+        state.emit(name, properties, None)
     }
 
     /// Sets the period for deterministic Info and Warn sampling.

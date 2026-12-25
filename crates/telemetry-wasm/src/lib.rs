@@ -4,7 +4,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use telemetry_privacy::{Consent, PrivacyGate};
 use telemetry_queue::{EventQueue, MemoryQueue, QueueConfig};
-use telemetry_schema::log::{normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY};
+use telemetry_schema::log::{
+    info_properties, is_log_event, normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY,
+    LOG_STACK_EVENT,
+};
 use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{
     new_id, validate_id, Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition,
@@ -118,7 +121,7 @@ impl WasmTelemetry {
         // These shapes require the native SDK's registration, sampling, or
         // aggregation state. The generic browser API cannot supply it.
         if matches!(name, COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT)
-            || (name == LOG_EVENT
+            || (is_log_event(name)
                 && ["grouping_key", "context_key", "context_value"]
                     .iter()
                     .any(|key| properties.contains_key(*key)))
@@ -174,7 +177,7 @@ impl WasmTelemetry {
                     .map_err(|_| failure())?;
             }
             Command::Event { name, properties } => {
-                if name == STACK_ERROR_EVENT {
+                if name == STACK_ERROR_EVENT || name == LOG_STACK_EVENT {
                     return Err(failure());
                 }
                 self.emit(&name, properties, now_ms)?;
@@ -212,15 +215,34 @@ impl WasmTelemetry {
                     self.emit(event, properties, now_ms)?;
                 }
             }
-            Command::Log { report, message } => {
-                if self.gate.enabled(Category::Diagnostics) {
+            Command::Log {
+                report,
+                message,
+                info,
+                stacktrace,
+            } => {
+                let with_stack =
+                    stacktrace.is_some() && self.gate.enabled(Category::ExtendedSupport);
+                if with_stack || self.gate.enabled(Category::Diagnostics) {
                     let mut properties =
                         props(serde_json::to_value(report).map_err(|_| failure())?)?;
                     if let Some(message) = message {
                         let message = normalize_log_message(&message).ok_or_else(failure)?;
                         properties.insert(LOG_MESSAGE_PROPERTY.to_owned(), message.into());
                     }
-                    self.emit(LOG_EVENT, properties, now_ms)?;
+                    properties.extend(
+                        info_properties(info.iter().map(|(name, value)| (name.as_str(), value)))
+                            .ok_or_else(failure)?,
+                    );
+                    let event = if with_stack {
+                        if let Some(frames) = stacktrace.as_deref().and_then(sanitize_stack) {
+                            properties.insert(STACKTRACE_PROPERTY.to_owned(), frames.into());
+                        }
+                        LOG_STACK_EVENT
+                    } else {
+                        LOG_EVENT
+                    };
+                    self.emit(event, properties, now_ms)?;
                 }
             }
             Command::Increment { name, amount } => self.emit(
@@ -348,6 +370,10 @@ enum Command {
         report: LogReport,
         #[serde(default)]
         message: Option<String>,
+        #[serde(default)]
+        info: Properties,
+        #[serde(default)]
+        stacktrace: Option<String>,
     },
     Increment {
         name: String,

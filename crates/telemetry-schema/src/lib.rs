@@ -214,13 +214,15 @@ impl Registry {
         for (key, rule) in &definition.properties {
             validate_id(key)?;
             if *rule == PropertyRule::StackTrace
-                && !(definition.name == stack::STACK_ERROR_EVENT
-                    && key == stack::STACKTRACE_PROPERTY)
+                && !(matches!(
+                    definition.name.as_str(),
+                    stack::STACK_ERROR_EVENT | log::LOG_STACK_EVENT
+                ) && key == stack::STACKTRACE_PROPERTY)
             {
                 return Err(SchemaError("stack trace property is reserved"));
             }
             if *rule == PropertyRule::Text
-                && !(definition.name == log::LOG_EVENT && key == log::LOG_MESSAGE_PROPERTY)
+                && !(log::is_log_event(&definition.name) && key == log::LOG_MESSAGE_PROPERTY)
             {
                 return Err(SchemaError("free-text property is reserved"));
             }
@@ -279,7 +281,17 @@ impl Registry {
                 return Err(SchemaError("invalid structured error properties"));
             }
         }
-        if event.event_name == log::LOG_EVENT {
+        let log_event = log::is_log_event(&event.event_name);
+        if log_event {
+            if event
+                .properties
+                .keys()
+                .filter(|key| log::is_info_property(key))
+                .count()
+                > log::MAX_LOG_INFO_FIELDS
+            {
+                return Err(SchemaError("too many log info fields"));
+            }
             let typed_fields = [
                 "code",
                 "component",
@@ -296,6 +308,12 @@ impl Registry {
             error_context(&event.properties)?;
         }
         for (key, value) in &event.properties {
+            if log_event && log::is_info_property(key) {
+                if !log::valid_info_value(value) {
+                    return Err(SchemaError("property value violates schema"));
+                }
+                continue;
+            }
             let rule = definition
                 .properties
                 .get(key)
@@ -368,14 +386,19 @@ pub fn validate_envelope(event: &Event, limits: &Limits) -> Result<(), SchemaErr
     }
     for (key, value) in &event.properties {
         validate_id(key)?;
-        let max_string_bytes =
-            if event.event_name == stack::STACK_ERROR_EVENT && key == stack::STACKTRACE_PROPERTY {
-                stack::MAX_STACK_BYTES
-            } else if event.event_name == log::LOG_EVENT && key == log::LOG_MESSAGE_PROPERTY {
-                log::MAX_LOG_MESSAGE_BYTES
-            } else {
-                limits.max_string_bytes
-            };
+        let max_string_bytes = if matches!(
+            event.event_name.as_str(),
+            stack::STACK_ERROR_EVENT | log::LOG_STACK_EVENT
+        ) && key == stack::STACKTRACE_PROPERTY
+        {
+            stack::MAX_STACK_BYTES
+        } else if log::is_log_event(&event.event_name)
+            && (key == log::LOG_MESSAGE_PROPERTY || log::is_info_property(key))
+        {
+            log::MAX_LOG_MESSAGE_BYTES
+        } else {
+            limits.max_string_bytes
+        };
         if value.as_str().is_some_and(|s| s.len() > max_string_bytes)
             || value.is_array()
             || value.is_object()

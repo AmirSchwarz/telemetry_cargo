@@ -123,7 +123,9 @@ class Telemetry {
 
   /// Queues a general log entry after diagnostics consent. [message] is sent
   /// as written and may hold up to 500 characters. A grouping key or context
-  /// pair must be registered first.
+  /// pair must be registered first. [info] holds up to 16 detail fields
+  /// (text, number or boolean), sent as `info.<name>`. [stack] is sent only
+  /// with extended support consent.
   Future<void> log({
     required String code,
     required String component,
@@ -134,6 +136,8 @@ class Telemetry {
     String? groupingKey,
     String? contextKey,
     String? contextValue,
+    Map<String, Object>? info,
+    StackTrace? stack,
   }) async {
     await command({
       'op': 'log',
@@ -148,6 +152,8 @@ class Telemetry {
       if (groupingKey != null) 'grouping_key': groupingKey,
       if (contextKey != null) 'context_key': contextKey,
       if (contextValue != null) 'context_value': contextValue,
+      if (info != null && info.isNotEmpty) 'info': info,
+      if (stack != null) 'stacktrace': stack.toString(),
     });
   }
 

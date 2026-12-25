@@ -47,8 +47,14 @@ class Telemetry:
         *,
         grouping_key: str | None = None,
         context: tuple[str, str] | None = None,
+        info: Mapping[str, Any] | None = None,
+        stacktrace: str | None = None,
     ) -> None:
-        """Queue a general log entry. The message is sent as written (500 characters at most)."""
+        """Queue a general log entry. The message is sent as written (500 characters at most).
+
+        ``info`` holds up to 16 detail fields (text, number or boolean), sent as
+        ``info.<name>``. ``stacktrace`` is sent only with extended support consent.
+        """
         fields: dict[str, Any] = {"report": dict(report)}
         if message is not None:
             fields["message"] = message
@@ -56,6 +62,10 @@ class Telemetry:
             fields["grouping_key"] = grouping_key
         if context is not None:
             fields["context_key"], fields["context_value"] = context
+        if info:
+            fields["info"] = dict(info)
+        if stacktrace is not None:
+            fields["stacktrace"] = stacktrace
         self._command("log", **fields)
 
     def report_error_with_stack(self, report: Mapping[str, Any], error: BaseException) -> None:

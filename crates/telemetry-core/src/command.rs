@@ -71,6 +71,10 @@ enum Command {
         context_key: Option<String>,
         #[serde(default)]
         context_value: Option<String>,
+        #[serde(default)]
+        info: Properties,
+        #[serde(default)]
+        stacktrace: Option<String>,
     },
     SetDiagnosticSampling {
         info_every: u32,
@@ -246,7 +250,13 @@ impl Telemetry {
                 grouping_key,
                 context_key,
                 context_value,
+                info,
+                stacktrace,
             } => {
+                let info: Vec<(&str, Value)> = info
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
                 let context = match (&context_key, &context_value) {
                     (Some(key), Some(value)) => Some((key.as_str(), value.as_str())),
                     (None, None) => None,
@@ -265,6 +275,8 @@ impl Telemetry {
                     message: message.as_deref(),
                     grouping_key: grouping_key.as_deref(),
                     context,
+                    info: &info,
+                    stacktrace: stacktrace.as_deref(),
                 })?
             }
             Command::SetDiagnosticSampling {

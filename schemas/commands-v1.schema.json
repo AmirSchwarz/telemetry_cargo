@@ -136,7 +136,13 @@
         "message": {"type": "string", "maxLength": 500},
         "grouping_key": {"type": "string"},
         "context_key": {"type": "string"},
-        "context_value": {"type": "string"}
+        "context_value": {"type": "string"},
+        "info": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {"type": ["string", "number", "boolean"]}
+        },
+        "stacktrace": {"type": "string"}
       },
       "required": ["report"],
       "dependentRequired": {"context_key": ["context_value"], "context_value": ["context_key"]}

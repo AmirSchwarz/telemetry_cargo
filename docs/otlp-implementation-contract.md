@@ -66,6 +66,13 @@ CRITICAL 21, or FATAL 24. The message is sent as
 same shape, checks identifiers against the app's `log` vocabulary, stores the
 record as event type `log`, and does not create an error group from it.
 
+Up to 16 detail fields are sent as `telemetry.property.info.<name>` with a
+string, number, or boolean value. With extended support consent a supplied
+stack is sanitized and the record body is `log.stack`, category
+`extended_support`, with the frames in `exception.stacktrace`. The server
+stores that record as event type `log` with a `stacktrace` property and
+checks it against the same `log` vocabulary.
+
 Native bindings use an omitted upload interval of 60 seconds and a default
 batch limit of 256. Explicit values take precedence. Browser flush scheduling
 and the signed delta metric wire format are unchanged.

@@ -172,9 +172,22 @@ func (sdk *Telemetry) ReportErrorWithStack(report ErrorReport, stack string) err
 // info, warn, error, critical or fatal. The message is optional, is sent as
 // written, and may hold up to 500 characters.
 func (sdk *Telemetry) Log(report ErrorReport, message string) error {
+	return sdk.LogWithInfo(report, message, nil, "")
+}
+
+// LogWithInfo is Log with detail fields and a stack. Each info field is sent
+// as info.<name> and holds text, a number or a boolean; at most 16 fields.
+// The stack is sent only with extended support consent.
+func (sdk *Telemetry) LogWithInfo(report ErrorReport, message string, info map[string]any, stack string) error {
 	fields := map[string]any{"report": report}
 	if message != "" {
 		fields["message"] = message
+	}
+	if len(info) > 0 {
+		fields["info"] = info
+	}
+	if stack != "" {
+		fields["stacktrace"] = stack
 	}
 	return sdk.invoke("log", fields)
 }
