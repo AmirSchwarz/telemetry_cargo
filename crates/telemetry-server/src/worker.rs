@@ -696,7 +696,9 @@ impl From<server_storage::JournalError> for WorkerError {
 }
 
 impl From<SealError> for WorkerError {
-    fn from(_: SealError) -> Self {
+    fn from(error: SealError) -> Self {
+        // The variant alone does not say which archive step failed.
+        eprintln!("telemetry archive step failed: {error}");
         Self::Archive
     }
 }
