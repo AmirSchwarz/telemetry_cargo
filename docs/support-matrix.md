@@ -36,6 +36,8 @@ Enable `extended_support` to queue and send stack-bearing error reports. The SDK
 
 The server uses the same `error` vocabulary for stack-bearing and ordinary diagnostics. Include the code, component, operation, and app releases needed by the apps you run, including previous releases for crash reports that arrive after an update. Upgrade the receiver before sending the new event format.
 
+General log entries use the `log` event and their own `log` vocabulary on the server. They need the same receiver upgrade before an app sends them.
+
 The original Unix crash marker records exit state. The opt-in Rust recovery path handles observed panics that survive an unclean exit, and the Kotlin integration handles JVM uncaught exceptions. These paths save a bounded private report and make it available for retry on the next launch. Swift and Flutter can submit reports recovered by an application or platform crash collector. Native fatal signal unwinding, symbolication and minidumps remain outside these integrations.
 
 ## Platform validation and remaining limits

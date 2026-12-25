@@ -55,6 +55,17 @@ the existing diagnostics queue and event delivery identity. The legacy
 `capture_error(code, message)` payload still records ERROR 17 and a redacted
 message under the existing schema.
 
+## General log entries
+
+`Telemetry::log` emits the built-in `log` event after diagnostics consent. It
+requires `code`, `component`, `operation`, `severity`, and `recoverability`,
+and accepts an optional `message`, `grouping_key`, and context pair. The
+record body is `log`. Severity text and number are INFO 9, WARN 13, ERROR 17,
+CRITICAL 21, or FATAL 24. The message is sent as
+`telemetry.property.message`, at most 500 characters. The server validates the
+same shape, checks identifiers against the app's `log` vocabulary, stores the
+record as event type `log`, and does not create an error group from it.
+
 Native bindings use an omitted upload interval of 60 seconds and a default
 batch limit of 256. Explicit values take precedence. Browser flush scheduling
 and the signed delta metric wire format are unchanged.

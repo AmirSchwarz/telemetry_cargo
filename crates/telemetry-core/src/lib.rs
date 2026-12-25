@@ -16,8 +16,8 @@ pub use diagnostic_sampling::LocalDiagnosticCounts;
 pub use telemetry_privacy::Consent;
 pub use telemetry_queue::QueueConfig;
 pub use telemetry_schema::{
-    Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition, Limits, Properties,
-    PropertyRule, RemoteSettings,
+    Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition, Limits, LogSeverity,
+    Properties, PropertyRule, RemoteSettings,
 };
 #[cfg(feature = "http")]
 pub use telemetry_transport::OtlpHttpTransport;
@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use telemetry_privacy::PrivacyGate;
 use telemetry_queue::{EventQueue, MemoryQueue};
+use telemetry_schema::log::{normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY};
 use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{error_context, new_id, now_unix_ms, validate_id, Registry};
 
@@ -127,6 +128,25 @@ pub struct RecoveredCrash<'a> {
 pub enum CrashReportOutcome {
     Queued,
     Denied,
+}
+
+/// A general log entry. It carries the same labels as a structured error and
+/// may add a short message, a registered grouping key and a registered
+/// context pair. Unlike an error it never opens an error group or an alert.
+///
+/// `message` is the only free text the SDK exports. It is trimmed, limited to
+/// 500 characters, and sent as written, so never pass secrets or input the
+/// user did not choose to send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogReport<'a> {
+    pub code: &'a str,
+    pub component: &'a str,
+    pub operation: &'a str,
+    pub severity: LogSeverity,
+    pub recoverability: Recoverability,
+    pub message: Option<&'a str>,
+    pub grouping_key: Option<&'a str>,
+    pub context: Option<(&'a str, &'a str)>,
 }
 
 /// A diagnostic below Error with fixed, application-defined labels.
@@ -294,7 +314,7 @@ impl State {
             self.diagnostics.denied = self.diagnostics.denied.saturating_add(1);
             return Ok(());
         }
-        if name == "error" {
+        if name == "error" || name == LOG_EVENT {
             if properties.get("grouping_key").is_some_and(|value| {
                 value
                     .as_str()
@@ -955,6 +975,36 @@ impl Telemetry {
         })
     }
 
+    /// Queues a general log entry after diagnostic consent is granted.
+    /// Log entries are not sampled. A grouping key or context pair must be
+    /// registered first, as for structured errors.
+    pub fn log(&self, report: LogReport<'_>) -> Result<(), Error> {
+        let mut state = self.state()?;
+        if !state.eligible(Category::Diagnostics)? {
+            return Ok(());
+        }
+        let mut properties = diagnostic_properties(
+            report.code,
+            report.component,
+            report.operation,
+            report.severity,
+            report.recoverability,
+        );
+        if let Some(message) = report.message {
+            let message =
+                normalize_log_message(message).ok_or(Error::InvalidInput("invalid log message"))?;
+            properties.insert(LOG_MESSAGE_PROPERTY.to_owned(), Value::String(message));
+        }
+        if let Some(key) = report.grouping_key {
+            properties.insert("grouping_key".to_owned(), json!(key));
+        }
+        if let Some((key, value)) = report.context {
+            properties.insert("context_key".to_owned(), json!(key));
+            properties.insert("context_value".to_owned(), json!(value));
+        }
+        state.emit(LOG_EVENT, properties, None)
+    }
+
     /// Sets the period for deterministic Info and Warn sampling.
     /// The first eligible report and each Nth report after it are retained.
     /// Each period is 1 through 1,024. Defaults are 10 for Info and 2 for Warn.
@@ -1370,6 +1420,7 @@ impl Telemetry {
             "native_crash_capture": false,
             "crash_session_recovery": false,
             "stack_traces": true,
+            "general_log": true,
             "recovered_crash_reporting": true,
             "automatic_process_metrics": false,
             "browser_indexeddb": false

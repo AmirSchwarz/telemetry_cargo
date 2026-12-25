@@ -7,7 +7,8 @@ use std::{
 
 use serde::Deserialize;
 use telemetry_schema::{
-    error_context, stack::STACK_ERROR_EVENT, validate_id, Event, PropertyRule, Registry,
+    error_context, log::LOG_EVENT, stack::STACK_ERROR_EVENT, validate_id, Event, PropertyRule,
+    Registry,
 };
 
 use crate::{valid_version, Metadata};
@@ -93,7 +94,7 @@ impl IdentifierPolicy {
                 .ok_or(IdentifierPolicyError::UnknownIdentifierProperty)?;
             let mut labels = BTreeMap::new();
             for (property, values) in configured {
-                if (event == "error"
+                if ((event == "error" || event == LOG_EVENT)
                     && matches!(property.as_str(), "context_key" | "context_value"))
                     || definition.properties.get(&property) != Some(&PropertyRule::Identifier)
                 {
@@ -135,7 +136,10 @@ impl IdentifierPolicy {
             return false;
         };
         let is_error = matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT);
-        if is_error {
+        // A log entry carries the same optional context pair as an error, and
+        // the pair is authorized by the same application vocabulary.
+        let contextual = is_error || event.event_name == LOG_EVENT;
+        if contextual {
             let Ok(context) = error_context(&event.properties) else {
                 return false;
             };
@@ -151,7 +155,7 @@ impl IdentifierPolicy {
             .properties
             .get(if is_error { "error" } else { &event.event_name });
         event.properties.iter().all(|(property, value)| {
-            if (is_error && matches!(property.as_str(), "context_key" | "context_value"))
+            if (contextual && matches!(property.as_str(), "context_key" | "context_value"))
                 || definition.properties.get(property) != Some(&PropertyRule::Identifier)
             {
                 return true;

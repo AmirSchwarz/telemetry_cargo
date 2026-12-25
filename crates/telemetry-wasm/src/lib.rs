@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use telemetry_privacy::{Consent, PrivacyGate};
 use telemetry_queue::{EventQueue, MemoryQueue, QueueConfig};
+use telemetry_schema::log::{normalize_log_message, LOG_EVENT, LOG_MESSAGE_PROPERTY};
 use telemetry_schema::stack::{sanitize_stack, STACKTRACE_PROPERTY, STACK_ERROR_EVENT};
 use telemetry_schema::{
     new_id, validate_id, Category, DiagnosticSeverity, ErrorSeverity, Event, EventDefinition,
@@ -117,6 +118,10 @@ impl WasmTelemetry {
         // These shapes require the native SDK's registration, sampling, or
         // aggregation state. The generic browser API cannot supply it.
         if matches!(name, COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT)
+            || (name == LOG_EVENT
+                && ["grouping_key", "context_key", "context_value"]
+                    .iter()
+                    .any(|key| properties.contains_key(*key)))
             || (name == "error"
                 && (["grouping_key", "context_key", "context_value"]
                     .iter()
@@ -207,6 +212,17 @@ impl WasmTelemetry {
                     self.emit(event, properties, now_ms)?;
                 }
             }
+            Command::Log { report, message } => {
+                if self.gate.enabled(Category::Diagnostics) {
+                    let mut properties =
+                        props(serde_json::to_value(report).map_err(|_| failure())?)?;
+                    if let Some(message) = message {
+                        let message = normalize_log_message(&message).ok_or_else(failure)?;
+                        properties.insert(LOG_MESSAGE_PROPERTY.to_owned(), message.into());
+                    }
+                    self.emit(LOG_EVENT, properties, now_ms)?;
+                }
+            }
             Command::Increment { name, amount } => self.emit(
                 "metric.increment",
                 props(json!({"name":name,"amount":amount}))?,
@@ -285,6 +301,16 @@ struct ErrorReport {
 }
 
 #[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LogReport {
+    code: String,
+    component: String,
+    operation: String,
+    severity: telemetry_schema::LogSeverity,
+    recoverability: Recoverability,
+}
+
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Recoverability {
     Unknown,
@@ -317,6 +343,11 @@ enum Command {
     ReportErrorWithStack {
         report: ErrorReport,
         stacktrace: String,
+    },
+    Log {
+        report: LogReport,
+        #[serde(default)]
+        message: Option<String>,
     },
     Increment {
         name: String,

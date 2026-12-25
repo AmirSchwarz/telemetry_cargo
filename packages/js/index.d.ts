@@ -26,6 +26,15 @@ export interface ErrorReport {
   severity: 'error' | 'critical' | 'fatal';
   recoverability: 'unknown' | 'recoverable' | 'unrecoverable';
 }
+export interface LogReport {
+  code: string;
+  component: string;
+  operation: string;
+  severity: 'info' | 'warn' | 'error' | 'critical' | 'fatal';
+  recoverability: 'unknown' | 'recoverable' | 'unrecoverable';
+}
+/** `message` is sent as written, up to 500 characters. Grouping keys and context pairs must be registered first. */
+export interface LogOptions { message?: string; groupingKey?: string; context?: { key: string; value: string }; }
 export declare function createTelemetry(config: Config): Promise<Telemetry>;
 export declare class Telemetry {
   private constructor();
@@ -35,6 +44,7 @@ export declare class Telemetry {
   action(id: string, options?: { result?: ActionResult }): Promise<void>;
   captureError(code: string, message?: string): Promise<void>;
   reportErrorWithStack(report: ErrorReport, stacktrace: string): Promise<void>;
+  log(report: LogReport, options?: LogOptions): Promise<void>;
   increment(name: string, amount?: number): Promise<void>;
   screenEnter(id: string): Promise<void>;
   screenLeave(id: string): Promise<void>;

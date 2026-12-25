@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use telemetry_schema::{
     diagnostic_otlp_severity,
+    log::LOG_EVENT,
     stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
     valid_metric_window, valid_span_histogram, validate_id, Category, Event, Limits, Properties,
     Registry, COUNTER_WINDOW_EVENT, SCHEMA_VERSION, SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
@@ -588,7 +589,9 @@ fn normalize_log(
     let timestamp = timestamp(&log.time_unix_nano)?;
     let common = Common::from_attributes(log.attributes, event_type == STACK_ERROR_EVENT)?;
     let expected_severity = match event_type.as_str() {
-        "error" | STACK_ERROR_EVENT => diagnostic_otlp_severity(&common.properties).ok()?,
+        "error" | STACK_ERROR_EVENT | LOG_EVENT => {
+            diagnostic_otlp_severity(&common.properties).ok()?
+        }
         "span" | "metric.increment" | COUNTER_WINDOW_EVENT | SPAN_WINDOW_EVENT => return None,
         _ => (9, "INFO"),
     };
@@ -1702,5 +1705,81 @@ mod tests {
         let decoded = decode(Signal::Logs, APP, b"{}").unwrap();
         assert!(decoded.records.is_empty());
         assert_eq!(decoded.rejected, 0);
+    }
+
+    #[test]
+    fn general_log_keeps_its_message_and_follows_the_application_vocabulary() {
+        let message = "The answer key is wrong.\nSee question 12.";
+        let entry = |code: &str, message: Option<&str>| {
+            let mut attributes = common("diagnostics");
+            attributes.extend([
+                string_attribute("telemetry.property.code", code),
+                string_attribute("telemetry.property.component", "quiz"),
+                string_attribute("telemetry.property.operation", "report"),
+                string_attribute("telemetry.property.severity", "warn"),
+                string_attribute("telemetry.property.recoverability", "unknown"),
+            ]);
+            if let Some(message) = message {
+                attributes.push(string_attribute("telemetry.property.message", message));
+            }
+            json!({
+                "timeUnixNano": TIME,
+                "severityNumber": 13,
+                "severityText": "WARN",
+                "body": {"stringValue": LOG_EVENT},
+                "attributes": attributes,
+            })
+        };
+        let mut wrong_severity = entry("question.reported", Some(message));
+        wrong_severity["severityNumber"] = json!(9);
+        wrong_severity["severityText"] = json!("INFO");
+        let too_long = "x".repeat(501);
+        let body = json!({
+            "resourceLogs": [log_resource(APP, vec![
+                entry("question.reported", Some(message)),
+                entry("question.reported", None),
+                entry("unregistered.code", Some(message)),
+                entry("question.reported", Some(" padded ")),
+                entry("question.reported", Some(&too_long)),
+                wrong_severity,
+            ])]
+        });
+        let policy = IdentifierPolicy::new(IdentifierVocabulary {
+            releases: vec!["1.0.0".to_owned()],
+            platforms: vec!["linux".to_owned()],
+            sdk_versions: vec!["0.1.0".to_owned()],
+            properties: BTreeMap::from([(
+                "log".to_owned(),
+                BTreeMap::from([
+                    ("code".to_owned(), vec!["question.reported".to_owned()]),
+                    ("component".to_owned(), vec!["quiz".to_owned()]),
+                    ("operation".to_owned(), vec!["report".to_owned()]),
+                ]),
+            )]),
+            ..IdentifierVocabulary::default()
+        })
+        .unwrap();
+        let decoded =
+            decode_registered(Signal::Logs, APP, body.to_string().as_bytes(), &policy).unwrap();
+        assert_eq!(decoded.rejected, 4);
+        assert_eq!(decoded.records.len(), 2);
+        let value: Value = serde_json::from_str(&decoded.records[0].payload).unwrap();
+        assert_eq!(value["event_type"], "log");
+        assert_eq!(value["severity_number"], 13);
+        assert_eq!(value["properties"]["message"], message);
+        assert_eq!(value["properties"]["code"], "question.reported");
+        let value: Value = serde_json::from_str(&decoded.records[1].payload).unwrap();
+        assert!(value["properties"].get("message").is_none());
+
+        // The message is free text, so it cannot be listed in a vocabulary.
+        let mut listed = IdentifierVocabulary::default();
+        listed.properties.insert(
+            "log".to_owned(),
+            BTreeMap::from([("message".to_owned(), vec!["anything".to_owned()])]),
+        );
+        assert_eq!(
+            IdentifierPolicy::new(listed).err(),
+            Some(IdentifierPolicyError::UnknownIdentifierProperty)
+        );
     }
 }

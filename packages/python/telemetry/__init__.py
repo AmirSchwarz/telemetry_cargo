@@ -40,6 +40,24 @@ class Telemetry:
     def capture_error(self, code: str, message: str = "") -> None:
         self._command("capture_error", code=code, message=message)
 
+    def log(
+        self,
+        report: Mapping[str, Any],
+        message: str | None = None,
+        *,
+        grouping_key: str | None = None,
+        context: tuple[str, str] | None = None,
+    ) -> None:
+        """Queue a general log entry. The message is sent as written (500 characters at most)."""
+        fields: dict[str, Any] = {"report": dict(report)}
+        if message is not None:
+            fields["message"] = message
+        if grouping_key is not None:
+            fields["grouping_key"] = grouping_key
+        if context is not None:
+            fields["context_key"], fields["context_value"] = context
+        self._command("log", **fields)
+
     def report_error_with_stack(self, report: Mapping[str, Any], error: BaseException) -> None:
         """Submit frames from the original exception when extended support is enabled."""
         frames = deque(islice(traceback.walk_tb(error.__traceback__), 256), maxlen=32)

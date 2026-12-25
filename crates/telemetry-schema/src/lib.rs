@@ -6,12 +6,14 @@ use std::{collections::BTreeMap, fmt, time::SystemTime};
 
 mod diagnostic_severity;
 mod error_context;
+pub mod log;
 mod remote_settings;
 pub mod stack;
 mod window;
 
 pub use diagnostic_severity::{diagnostic_otlp_severity, DiagnosticSeverity};
 pub use error_context::error_context;
+pub use log::LogSeverity;
 pub use remote_settings::{
     RemoteSettings, MAX_REMOTE_SETTINGS_BYTES, REMOTE_SETTINGS_PATH, REMOTE_SETTINGS_SCHEMA_VERSION,
 };
@@ -98,6 +100,8 @@ pub enum PropertyRule {
     Enum(Vec<String>),
     RedactedText,
     StackTrace,
+    /// A short free-text message. Reserved for the general log event.
+    Text,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -215,6 +219,11 @@ impl Registry {
             {
                 return Err(SchemaError("stack trace property is reserved"));
             }
+            if *rule == PropertyRule::Text
+                && !(definition.name == log::LOG_EVENT && key == log::LOG_MESSAGE_PROPERTY)
+            {
+                return Err(SchemaError("free-text property is reserved"));
+            }
             if let PropertyRule::Enum(values) = rule {
                 if values.is_empty() || values.len() > 64 {
                     return Err(SchemaError("invalid property enum"));
@@ -270,6 +279,22 @@ impl Registry {
                 return Err(SchemaError("invalid structured error properties"));
             }
         }
+        if event.event_name == log::LOG_EVENT {
+            let typed_fields = [
+                "code",
+                "component",
+                "operation",
+                "severity",
+                "recoverability",
+            ];
+            if typed_fields
+                .iter()
+                .any(|field| !event.properties.contains_key(*field))
+            {
+                return Err(SchemaError("invalid structured log properties"));
+            }
+            error_context(&event.properties)?;
+        }
         for (key, value) in &event.properties {
             let rule = definition
                 .properties
@@ -284,6 +309,7 @@ impl Registry {
                     .is_some_and(|s| allowed.iter().any(|a| a == s)),
                 PropertyRule::RedactedText => value.as_str() == Some(REDACTED),
                 PropertyRule::StackTrace => value.as_str().is_some_and(stack::validate_stack),
+                PropertyRule::Text => value.as_str().is_some_and(log::valid_log_message),
             };
             if !valid {
                 return Err(SchemaError("property value violates schema"));
@@ -345,6 +371,8 @@ pub fn validate_envelope(event: &Event, limits: &Limits) -> Result<(), SchemaErr
         let max_string_bytes =
             if event.event_name == stack::STACK_ERROR_EVENT && key == stack::STACKTRACE_PROPERTY {
                 stack::MAX_STACK_BYTES
+            } else if event.event_name == log::LOG_EVENT && key == log::LOG_MESSAGE_PROPERTY {
+                log::MAX_LOG_MESSAGE_BYTES
             } else {
                 limits.max_string_bytes
             };

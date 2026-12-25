@@ -30,10 +30,7 @@ impl SourceOffer {
         ))
         .map_err(|_| "invalid source Link header")?;
         let revision = HeaderValue::from_str(revision).map_err(|_| "invalid source revision")?;
-        Ok(Self {
-            revision,
-            link,
-        })
+        Ok(Self { revision, link })
     }
 
     pub fn page(&self) -> Html<String> {

@@ -24,6 +24,52 @@ off even when an endpoint is configured. See the
 [URL setup checklist](opentelemetry.md#url-setup-checklist) and
 [authentication examples](opentelemetry.md#clickstack-authentication).
 
+## General log entries
+
+Use the `log` event for an entry that is not an error report: a status line, a warning, or feedback a user chose to send. It needs `diagnostics` consent and carries the same fields as a structured error: `code`, `component`, `operation`, `severity` and `recoverability`, plus an optional registered grouping key and an optional registered context pair. Severity is `info`, `warn`, `error`, `critical` or `fatal`.
+
+A log entry can also carry a `message`. This is the only free text the SDK exports. It is trimmed, CRLF becomes LF, and it is rejected when empty, longer than 500 characters, or when it contains a control character other than a line feed or tab. The text is sent as written, so pass only text the user chose to send or that the application wrote itself. See [privacy](privacy.md#allowed-data).
+
+Log entries are not sampled and never open an error group or an alert. Read them on the admin Events page or through the events API.
+
+```rust
+use telemetry_rust::{LogReport, LogSeverity, Recoverability};
+
+sdk.log(LogReport {
+    code: "question.reported",
+    component: "quiz",
+    operation: "report",
+    severity: LogSeverity::Info,
+    recoverability: Recoverability::Unknown,
+    message: Some("The answer key for question 12 is wrong."),
+    grouping_key: None,
+    context: None,
+})?;
+```
+
+Every binding accepts the same entry as a JSON command:
+
+```json
+{
+  "op": "log",
+  "report": {
+    "code": "question.reported",
+    "component": "quiz",
+    "operation": "report",
+    "severity": "info",
+    "recoverability": "unknown"
+  },
+  "message": "The answer key for question 12 is wrong.",
+  "grouping_key": "wrong-answer",
+  "context_key": "media",
+  "context_value": "pdf"
+}
+```
+
+`message`, `grouping_key` and the context pair are optional. Python (`log`), Go (`Log`), Dart (`log`), Node.js (`log`) and browser JavaScript (`log`) have wrappers. Kotlin and Swift send the JSON command through `command`. The browser build accepts the report and the message only.
+
+The server accepts a log entry only when the app's vocabulary lists its code, component and operation under `log`, for example `"properties": {"log": {"code": ["question.reported"], "component": ["quiz"], "operation": ["report"]}}`. A grouping key is listed the same way, and a context pair under `error_context`. Upgrade the server before an app sends log entries: an older server rejects them.
+
 ## Errors with stack traces
 
 After obtaining permission, enable `extended_support` and pass the stack from the failure site to the binding's stack-reporting method. Use registered error identifiers for the code, component, and operation. Upgrade Telemetrics receivers before enabling stack export. Each error report shows a matching retained stack when available.

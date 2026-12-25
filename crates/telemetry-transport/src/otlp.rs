@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use telemetry_schema::{
     diagnostic_otlp_severity,
+    log::LOG_EVENT,
     stack::{OTLP_STACKTRACE_ATTRIBUTE, STACKTRACE_PROPERTY, STACK_ERROR_EVENT},
     validate_envelope, Category, Event, Limits, Registry, WindowMetric, COUNTER_WINDOW_EVENT,
     SPAN_HISTOGRAM_BOUNDS_MS, SPAN_WINDOW_EVENT,
@@ -303,13 +304,15 @@ fn metric_window(
 }
 
 fn log(event: &Event, timestamp: u64) -> Result<Value, TransportError> {
-    let (severity_number, severity_text) =
-        if matches!(event.event_name.as_str(), "error" | STACK_ERROR_EVENT) {
-            diagnostic_otlp_severity(&event.properties)
-                .map_err(|_| invalid("invalid structured diagnostic severity"))?
-        } else {
-            (9, "INFO")
-        };
+    let (severity_number, severity_text) = if matches!(
+        event.event_name.as_str(),
+        "error" | STACK_ERROR_EVENT | LOG_EVENT
+    ) {
+        diagnostic_otlp_severity(&event.properties)
+            .map_err(|_| invalid("invalid structured diagnostic severity"))?
+    } else {
+        (9, "INFO")
+    };
     let mut attributes = common_attributes(event);
     for (key, value) in &event.properties {
         let attribute_name = if event.event_name == STACK_ERROR_EVENT && key == STACKTRACE_PROPERTY
@@ -1090,5 +1093,42 @@ mod tests {
         assert_eq!(OtlpSignal::Metrics.rejected_field(), "rejectedDataPoints");
         assert_eq!(OtlpSignal::Traces.rejected_field(), "rejectedSpans");
         assert_eq!(serde_json::to_value(OtlpSignal::Logs).unwrap(), "logs");
+    }
+
+    #[test]
+    fn general_log_exports_its_severity_and_message() {
+        let log = |severity: &str| {
+            event(
+                LOG_EVENT,
+                Category::Diagnostics,
+                json!({
+                    "code": "question.reported",
+                    "component": "quiz",
+                    "operation": "report",
+                    "severity": severity,
+                    "recoverability": "unknown",
+                    "message": "The answer key is wrong.\nSee question 12.",
+                }),
+            )
+        };
+        let requests = otlp_requests(&[log("info"), log("warn"), log("critical")]).unwrap();
+        let logs = &requests[0].body["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+        assert_eq!(logs[0]["body"]["stringValue"], LOG_EVENT);
+        assert_eq!(logs[0]["severityNumber"], 9);
+        assert_eq!(logs[1]["severityText"], "WARN");
+        assert_eq!(logs[2]["severityNumber"], 21);
+        assert_eq!(
+            attribute_value(&logs[0]["attributes"], "telemetry.property.message")["stringValue"],
+            "The answer key is wrong.\nSee question 12."
+        );
+
+        let mut padded = log("info");
+        padded
+            .properties
+            .insert("message".to_owned(), json!(" padded "));
+        assert!(otlp_requests(&[padded]).is_err());
+        let mut untyped = log("info");
+        untyped.properties.remove("severity");
+        assert!(otlp_requests(&[untyped]).is_err());
     }
 }

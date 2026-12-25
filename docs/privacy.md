@@ -18,6 +18,8 @@ Use fixed semantic names such as `search.submit` and `document.import`, not user
 
 The standard error API retains a controlled error code and replaces the entire raw message with `[redacted]`. It does not attempt to preserve free text with a PII-detection regex. The tracing bridge exports only explicitly supplied `telemetry_code` values on error events; the Python logging handler uses the fixed code `python.logging`. Logging text, paths and tracebacks are not exported by those adapters.
 
+The general `log` event is the one exception. Its optional `message` is exported as written, after trimming, with a limit of 500 characters and no control characters other than line feed and tab. It uses `diagnostics` consent. Nothing scans this text, so the application is responsible for what it passes: use it for text the user chose to send, or for fixed text the application wrote. Do not pass exception messages, paths, tokens or other captured input. Free text cannot be registered on any other event.
+
 The explicit stack-reporting API uses `extended_support` consent. It keeps at most 32 recognized frames or 4 KiB per stack. It processes runtime frame text into function symbols, source file basenames and line numbers. Raw exception messages, arguments, full paths and raw addresses are discarded. Pass compiler- or runtime-generated frames. Symbols and filenames can still be sensitive if the application derives them from user data.
 
 Rust and Kotlin crash capture require separate host opt-in and a private report directory. When withdrawing consent, disarm capture and clear the pending report as well as turning off Extended Support in the SDK. Withdrawal clears the local capture and queue paths. Server-side copies follow the collector's retention policy.

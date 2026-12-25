@@ -131,6 +131,18 @@
     },
     {
       "properties": {
+        "op": {"const": "log"},
+        "report": {"$ref": "#/$defs/log_report"},
+        "message": {"type": "string", "maxLength": 500},
+        "grouping_key": {"type": "string"},
+        "context_key": {"type": "string"},
+        "context_value": {"type": "string"}
+      },
+      "required": ["report"],
+      "dependentRequired": {"context_key": ["context_value"], "context_value": ["context_key"]}
+    },
+    {
+      "properties": {
         "op": {"const": "set_diagnostic_sampling"},
         "info_every": {"$ref": "#/$defs/sampling_period"},
         "warn_every": {"$ref": "#/$defs/sampling_period"}
@@ -312,6 +324,22 @@
         "operation": {"type": "string"},
         "severity": {
           "enum": ["error", "critical", "fatal"]
+        },
+        "recoverability": {
+          "enum": ["unknown", "recoverable", "unrecoverable"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "log_report": {
+      "type": "object",
+      "required": ["code", "component", "operation", "severity", "recoverability"],
+      "properties": {
+        "code": {"type": "string"},
+        "component": {"type": "string"},
+        "operation": {"type": "string"},
+        "severity": {
+          "enum": ["info", "warn", "error", "critical", "fatal"]
         },
         "recoverability": {
           "enum": ["unknown", "recoverable", "unrecoverable"]

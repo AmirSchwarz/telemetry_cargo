@@ -41,6 +41,8 @@ class TelemetryErrorReport {
   };
 }
 
+enum TelemetryLogSeverity { info, warn, error, critical, fatal }
+
 class TelemetryException implements Exception {
   final String message;
   const TelemetryException(this.message);
@@ -117,6 +119,36 @@ class Telemetry {
 
   Future<void> captureError(String code, String message) async {
     await command({'op': 'capture_error', 'code': code, 'message': message});
+  }
+
+  /// Queues a general log entry after diagnostics consent. [message] is sent
+  /// as written and may hold up to 500 characters. A grouping key or context
+  /// pair must be registered first.
+  Future<void> log({
+    required String code,
+    required String component,
+    required String operation,
+    TelemetryLogSeverity severity = TelemetryLogSeverity.info,
+    TelemetryRecoverability recoverability = TelemetryRecoverability.unknown,
+    String? message,
+    String? groupingKey,
+    String? contextKey,
+    String? contextValue,
+  }) async {
+    await command({
+      'op': 'log',
+      'report': {
+        'code': code,
+        'component': component,
+        'operation': operation,
+        'severity': severity.name,
+        'recoverability': recoverability.name,
+      },
+      if (message != null) 'message': message,
+      if (groupingKey != null) 'grouping_key': groupingKey,
+      if (contextKey != null) 'context_key': contextKey,
+      if (contextValue != null) 'context_value': contextValue,
+    });
   }
 
   /// Use the stack from the original catch site. Sending frames requires

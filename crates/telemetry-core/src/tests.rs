@@ -1303,3 +1303,185 @@ fn grouped_and_legacy_errors_restore_without_persisting_registration() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
+
+fn log_report() -> LogReport<'static> {
+    LogReport {
+        code: "question.reported",
+        component: "quiz",
+        operation: "report",
+        severity: LogSeverity::Info,
+        recoverability: Recoverability::Unknown,
+        message: None,
+        grouping_key: None,
+        context: None,
+    }
+}
+
+#[test]
+fn general_log_uses_diagnostic_consent_and_keeps_a_bounded_message() {
+    let transport = Arc::new(RecordingTransport::default());
+    let sdk = Telemetry::with_transport(config(), transport.clone()).unwrap();
+    let report = LogReport {
+        message: Some("  The answer key is wrong.\r\nSee question 12.  "),
+        ..log_report()
+    };
+    // Without consent nothing is queued, and the message is not even inspected.
+    sdk.log(LogReport {
+        message: Some("bell\u{7}"),
+        ..report
+    })
+    .unwrap();
+    assert_eq!(sdk.diagnostics().denied, 1);
+    assert_eq!(sdk.diagnostics().queue_depth, 0);
+
+    sdk.set_consent(Category::Diagnostics, true).unwrap();
+    let longest = "ä".repeat(500);
+    for invalid in ["", " \n ", "bell\u{7}", &format!("{longest}ä")] {
+        assert_eq!(
+            sdk.log(LogReport {
+                message: Some(invalid),
+                ..report
+            }),
+            Err(Error::InvalidInput("invalid log message"))
+        );
+    }
+    assert!(matches!(
+        sdk.log(LogReport {
+            component: "/private/path",
+            ..report
+        }),
+        Err(Error::InvalidInput(_))
+    ));
+    // The longest message fits the default string and event limits.
+    sdk.log(LogReport {
+        message: Some(&longest),
+        ..report
+    })
+    .unwrap();
+    sdk.log(report).unwrap();
+    sdk.log(log_report()).unwrap();
+    // Every log entry is kept: the Info and Warn sampling applies to errors only.
+    for _ in 0..5 {
+        sdk.log(log_report()).unwrap();
+    }
+    sdk.flush(Duration::from_secs(1)).unwrap();
+
+    let events = transport.events.lock().unwrap();
+    assert_eq!(events.len(), 8);
+    assert_eq!(events[0].properties["message"], json!(longest));
+    let log = &events[1];
+    assert_eq!(log.event_name, "log");
+    assert_eq!(log.category, Category::Diagnostics);
+    assert_eq!(
+        log.properties,
+        props([
+            ("code", json!("question.reported")),
+            ("component", json!("quiz")),
+            ("operation", json!("report")),
+            ("severity", json!("info")),
+            ("recoverability", json!("unknown")),
+            (
+                "message",
+                json!("The answer key is wrong.\nSee question 12.")
+            ),
+        ])
+    );
+    assert!(!events[2].properties.contains_key("message"));
+}
+
+#[test]
+fn general_log_grouping_and_context_must_be_registered() {
+    let sdk = Telemetry::init(enabled_config()).unwrap();
+    let grouped = LogReport {
+        grouping_key: Some("wrong-answer"),
+        ..log_report()
+    };
+    let contextual = LogReport {
+        context: Some(("media", "pdf")),
+        ..log_report()
+    };
+    assert_eq!(
+        sdk.log(grouped),
+        Err(Error::InvalidInput("error grouping key is not registered"))
+    );
+    assert_eq!(
+        sdk.log(contextual),
+        Err(Error::InvalidInput("error context pair is not registered"))
+    );
+    sdk.register_error_grouping_key("wrong-answer").unwrap();
+    sdk.register_error_context("media", "pdf").unwrap();
+    sdk.log(grouped).unwrap();
+    sdk.log(contextual).unwrap();
+    sdk.command(json!({
+        "op": "log",
+        "report": {
+            "code": "question.reported",
+            "component": "quiz",
+            "operation": "report",
+            "severity": "warn",
+            "recoverability": "recoverable"
+        },
+        "message": " Typo in the second option. ",
+        "grouping_key": "wrong-answer",
+        "context_key": "media",
+        "context_value": "pdf"
+    }))
+    .unwrap();
+    assert!(sdk
+        .command(json!({
+            "op": "log",
+            "report": {
+                "code": "question.reported",
+                "component": "quiz",
+                "operation": "report",
+                "severity": "info",
+                "recoverability": "unknown"
+            },
+            "context_key": "media"
+        }))
+        .is_err());
+    // Trace and Debug stay local-only diagnostics; they are not log levels.
+    assert!(sdk
+        .command(json!({
+            "op": "log",
+            "report": {
+                "code": "question.reported",
+                "component": "quiz",
+                "operation": "report",
+                "severity": "debug",
+                "recoverability": "unknown"
+            }
+        }))
+        .is_err());
+
+    let queued = sdk.state().unwrap().queue.batch(10, now_unix_ms()).unwrap();
+    assert_eq!(queued.len(), 3);
+    assert_eq!(queued[2].properties["severity"], "warn");
+    assert_eq!(
+        queued[2].properties["message"],
+        "Typo in the second option."
+    );
+    assert_eq!(queued[2].properties["grouping_key"], "wrong-answer");
+    assert_eq!(queued[2].properties["context_value"], "pdf");
+
+    // The generic event entry point applies the same rules and does not
+    // normalize: it rejects a message that is not already in final form.
+    let mut properties = queued[2].properties.clone();
+    properties.insert("message".into(), " padded ".into());
+    assert!(sdk.event("log", properties.clone()).is_err());
+    properties.insert("message".into(), "final".into());
+    properties.remove("severity");
+    assert!(sdk.event("log", properties).is_err());
+}
+
+#[test]
+fn free_text_cannot_be_registered_on_application_events() {
+    let sdk = Telemetry::init(enabled_config()).unwrap();
+    assert!(sdk
+        .register_event(EventDefinition {
+            name: "feedback.sent".into(),
+            category: Category::Diagnostics,
+            properties: BTreeMap::from([("message".to_owned(), PropertyRule::Text)]),
+        })
+        .is_err());
+}

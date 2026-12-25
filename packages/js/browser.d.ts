@@ -1,4 +1,4 @@
-import type { ActionResult, Capabilities, Category, Diagnostics, ErrorReport, EventDefinition, ExportProtocol, Limits, QueueConfig } from './index.js';
+import type { ActionResult, Capabilities, Category, Diagnostics, ErrorReport, EventDefinition, ExportProtocol, Limits, LogReport, QueueConfig } from './index.js';
 export interface BrowserConfig {
   app_id: string; app_version: string;
   endpoint?: string | null; ingestion_token?: string | null;
@@ -18,6 +18,8 @@ export declare class BrowserTelemetry {
   action(id: string, options?: { result?: ActionResult }): void;
   captureError(code: string, message?: string): void;
   reportErrorWithStack(report: ErrorReport, stacktrace: string): void;
+  /** `message` is sent as written, up to 500 characters. */
+  log(report: LogReport, options?: { message?: string }): void;
   increment(name: string, amount?: number): void;
   span(name: string): () => void;
   diagnostics(): Diagnostics;

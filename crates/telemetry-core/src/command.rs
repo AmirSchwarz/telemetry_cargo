@@ -1,7 +1,7 @@
 use super::{
     ActionResult, Category, CrashReportOutcome, DiagnosticReport, DiagnosticSeverity, Error,
-    ErrorReport, ErrorSeverity, EventDefinition, Properties, Recoverability, RecoveredCrash,
-    Telemetry, WorkflowOutcome,
+    ErrorReport, ErrorSeverity, EventDefinition, LogReport, LogSeverity, Properties,
+    Recoverability, RecoveredCrash, Telemetry, WorkflowOutcome,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,6 +60,17 @@ enum Command {
     },
     ReportDiagnostic {
         report: TypedReport<DiagnosticSeverity>,
+    },
+    Log {
+        report: TypedReport<LogSeverity>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        grouping_key: Option<String>,
+        #[serde(default)]
+        context_key: Option<String>,
+        #[serde(default)]
+        context_value: Option<String>,
     },
     SetDiagnosticSampling {
         info_every: u32,
@@ -228,6 +239,33 @@ impl Telemetry {
             }
             Command::ReportDiagnostic { report } => {
                 self.report_diagnostic(report.diagnostic_report())?
+            }
+            Command::Log {
+                report,
+                message,
+                grouping_key,
+                context_key,
+                context_value,
+            } => {
+                let context = match (&context_key, &context_value) {
+                    (Some(key), Some(value)) => Some((key.as_str(), value.as_str())),
+                    (None, None) => None,
+                    _ => {
+                        return Err(Error::InvalidInput(
+                            "log context key and value are required together",
+                        ))
+                    }
+                };
+                self.log(LogReport {
+                    code: &report.code,
+                    component: &report.component,
+                    operation: &report.operation,
+                    severity: report.severity,
+                    recoverability: report.recoverability.into(),
+                    message: message.as_deref(),
+                    grouping_key: grouping_key.as_deref(),
+                    context,
+                })?
             }
             Command::SetDiagnosticSampling {
                 info_every,

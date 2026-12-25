@@ -43,6 +43,14 @@ export class Telemetry {
   async reportErrorWithStack(report, stacktrace) {
     await this.#async('report_error_with_stack', { report, stacktrace });
   }
+  async log(report, { message, groupingKey, context } = {}) {
+    await this.#async('log', {
+      report,
+      ...(message === undefined ? {} : { message }),
+      ...(groupingKey === undefined ? {} : { grouping_key: groupingKey }),
+      ...(context === undefined ? {} : { context_key: context.key, context_value: context.value }),
+    });
+  }
   async increment(name, amount = 1) { await this.#async('increment', { name, amount }); }
   async screenEnter(id) { await this.#async('screen_enter', { id }); }
   async screenLeave(id) { await this.#async('screen_leave', { id }); }

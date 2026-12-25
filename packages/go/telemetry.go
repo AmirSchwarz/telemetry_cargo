@@ -168,6 +168,17 @@ func (sdk *Telemetry) ReportErrorWithStack(report ErrorReport, stack string) err
 	})
 }
 
+// Log queues a general log entry after diagnostics consent. Severity is
+// info, warn, error, critical or fatal. The message is optional, is sent as
+// written, and may hold up to 500 characters.
+func (sdk *Telemetry) Log(report ErrorReport, message string) error {
+	fields := map[string]any{"report": report}
+	if message != "" {
+		fields["message"] = message
+	}
+	return sdk.invoke("log", fields)
+}
+
 func (sdk *Telemetry) Increment(name string, amount float64) error {
 	return sdk.invoke("increment", map[string]any{"name": name, "amount": amount})
 }
